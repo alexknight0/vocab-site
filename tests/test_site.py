@@ -1,0 +1,628 @@
+"""Playwright tests for the Vocabulary site against a fake API (no network, no real sign-in).
+
+Run:  ~/projects/ai-tool-venv/bin/python tests/test_site.py
+The site is served from this repo on a local port; the Firebase modules, the jsDelivr update
+light and the vocabulary API are all answered by page routes.
+"""
+import json
+import re
+import sys
+import tempfile
+import threading
+import time
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+API = "https://vocab-api.alexknight0.workers.dev"
+ALEX = {"uid": "u-alex", "email": "alex@example.com"}
+OTHER = {"uid": "u-other", "email": "other@example.com"}
+
+failures = []
+
+
+def check(cond, label):
+    print(("PASS " if cond else "FAIL ") + label)
+    if not cond:
+        failures.append(label)
+
+
+# ---------------------------------------------------------------- fake Firebase
+FAKE_APP = "export function initializeApp(c, n) { return { n }; }"
+FAKE_AUTH = """
+export const browserLocalPersistence = {}, browserPopupRedirectResolver = {};
+export class GoogleAuthProvider {}
+const listeners = [];
+const auth = { currentUser: null };
+function user(raw) { return raw && { ...raw, getIdToken: async () => 'tok:' + raw.email }; }
+function set(raw) {
+  if (raw) localStorage.setItem('fake:user', JSON.stringify(raw)); else localStorage.removeItem('fake:user');
+  auth.currentUser = user(raw);
+  for (const l of listeners) l(auth.currentUser);
+}
+export function initializeAuth() { return auth; }
+export function onAuthStateChanged(a, cb) {
+  listeners.push(cb);
+  setTimeout(() => { auth.currentUser = user(JSON.parse(localStorage.getItem('fake:user') || 'null')); cb(auth.currentUser); }, 30);
+}
+export async function signInWithPopup() {
+  if (window.__popupError) throw Object.assign(new Error('x'), { code: window.__popupError });
+  set(window.__popupUser);
+}
+export async function signOut() { set(null); }
+"""
+
+
+# ---------------------------------------------------------------- fake API
+class FakeApi:
+    def __init__(self, effective=True, settings=True):
+        self.effective = effective
+        self.settings = settings
+        self.mode = "ok"  # ok | down
+        self.delay = 0
+        self.t0 = int(time.time() * 1000) - 10_000_000
+        self.words = {}
+        self.events = []
+        self.log = []  # (method, path, query, body)
+        self.batch_sizes = []
+        self.opts = {"ko.families_known": True, "ko.loanwords_known": True}
+        self.tick = 0
+        sources = ["smarter-subs", "korean-dict", "base-list", "anki"]
+        statuses = ["known", "learning", "ignored", "unknown"]
+        for i in range(10000):
+            lemma = chr(0xAC00 + i)
+            src = sources[i % 4]
+            self.words[("ko", lemma)] = dict(lemma=lemma, status=statuses[i % 4], pos=None, source=src,
+                                             inferred=1 if src in ("base-list", "anki") else 0,
+                                             updated_at=self.t0 + i * 1000)
+        for lemma, status, src, inf in [("먹다", "known", "smarter-subs", 0), ("공부하다", "learning", "korean-dict", 0),
+                                        ("사과나무", "known", "base-list", 1)]:
+            self.words[("ko", lemma)] = dict(lemma=lemma, status=status, pos=None, source=src, inferred=inf,
+                                             updated_at=self.t0 + 20_000_000)
+        self.words[("en", "apple")] = dict(lemma="apple", status="learning", pos=None, source="anki", inferred=0, updated_at=self.t0)
+        self.words[("en", "banana")] = dict(lemma="banana", status="known", pos=None, source="anki", inferred=1, updated_at=self.t0 + 5)
+        self.events = [
+            dict(id=1, lang="ko", lemma="먹다", old_status=None, new_status="learning", source="smarter-subs", inferred=0, at=self.t0 + 100),
+            dict(id=2, lang="ko", lemma="먹다", old_status="learning", new_status="known", source="smarter-subs", inferred=0, at=self.t0 + 200),
+        ]
+
+    def now(self):
+        return int(time.time() * 1000)
+
+    def word(self, lang, lemma):
+        return self.words.get((lang, lemma))
+
+    def apply(self, lang, c):
+        key = (lang, c["lemma"])
+        old = self.words.get(key)
+        at = c.get("at") or self.now()
+        w = dict(lemma=c["lemma"], status=c["status"], pos=c.get("pos"), source=c.get("source", "api"),
+                 inferred=1 if c.get("inferred") else 0, updated_at=at)
+        self.words[key] = w
+        self.events.append(dict(id=len(self.events) + 1, lang=lang, lemma=c["lemma"], old_status=old["status"] if old else None,
+                                new_status=c["status"], source=w["source"], inferred=w["inferred"], at=at))
+        return w
+
+    def effective_rows(self, lang):
+        rows = []
+        for (l, lemma), w in self.words.items():
+            if l == lang and w["status"] != "unknown":
+                rows.append(dict(lemma=lemma, status=w["status"], via="explicit"))
+        if lang == "ko":
+            for i, lemma in enumerate(sorted(x for (l, x), w in self.words.items() if l == "ko" and w["status"] == "known")[:5]):
+                rows.append(dict(lemma=lemma + "하다", status="known", via="family") if (lemma + "하다") not in [r["lemma"] for r in rows] else dict(lemma=lemma, status="known", via="explicit"))
+            rows.append(dict(lemma="커피", status="known", via="loanword"))
+        return rows
+
+    def handle(self, route):
+        req = route.request
+        u = urlparse(req.url)
+        h = {"access-control-allow-origin": "*", "access-control-allow-headers": "authorization,content-type",
+             "access-control-allow-methods": "GET,POST,PUT,OPTIONS"}
+        if req.method == "OPTIONS":
+            return route.fulfill(status=204, headers=h)
+        if self.mode == "down":
+            return route.abort()
+        if self.delay:
+            time.sleep(self.delay)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        body = json.loads(req.post_data) if req.post_data else None
+        path = unquote(u.path)
+        self.log.append((req.method, path, q, body))
+        auth = req.headers.get("authorization", "")
+        if auth != "Bearer tok:" + ALEX["email"]:
+            return route.fulfill(status=403 if auth.startswith("Bearer tok:") else 401, headers=h, content_type="application/json",
+                                 body=json.dumps({"error": "not allowed"}))
+
+        def ok(data, status=200, ctype="application/json", raw=False):
+            route.fulfill(status=status, headers=h, content_type=ctype, body=data if raw else json.dumps(data))
+
+        lang = q.get("lang", "ko")
+        now = self.now()
+        if path == "/words" and req.method == "GET":
+            since = int(q["since"]) if "since" in q else None
+            rows = [w for (l, _), w in self.words.items() if l == lang]
+            if since is None:
+                rows = [w for w in rows if w["status"] != "unknown"]
+            else:
+                rows = [w for w in rows if w["updated_at"] >= since]
+            rows.sort(key=lambda w: (w["updated_at"], w["lemma"]))
+            limit = int(q.get("limit", 5000))
+            more = len(rows) > limit
+            return ok(dict(words=rows[:limit], more=more, now=now))
+        if path == "/words/batch" and req.method == "POST":
+            ch = body["changes"]
+            if not 1 <= len(ch) <= 500:
+                return ok({"error": "changes must be a list of 1-500"}, 400)
+            for c in ch:
+                if not re.match(r"^[a-z0-9][a-z0-9._-]{0,39}$", c.get("source") or body.get("source") or "api"):
+                    return ok({"error": "bad source"}, 400)
+            self.batch_sizes.append(len(ch))
+            for c in ch:
+                c.setdefault("source", body.get("source", "api"))
+                self.apply(body["lang"], c)
+            return ok(dict(applied=len(ch), ignored=0, now=now))
+        m = re.match(r"^/words/([^/]+)$", path)
+        if m and req.method == "PUT":
+            w = self.apply(lang, dict(body, lemma=m.group(1)))
+            return ok(dict(applied=True, word=w, now=now))
+        if path == "/stats":
+            counts = {}
+            for (l, _), w in self.words.items():
+                counts.setdefault(l, {}).setdefault(w["status"], 0)
+                counts[l][w["status"]] += 1
+            return ok(dict(counts=counts, now=now))
+        if path == "/export":
+            words = [dict(lang=l, **w) for (l, _), w in self.words.items()]
+            if q.get("format") == "csv":
+                return ok("lang,lemma,status\n" + "\n".join(f"{w['lang']},{w['lemma']},{w['status']}" for w in words[:5]) + "\n", ctype="text/csv", raw=True)
+            data = dict(version=1, exported_at=now, words=words)
+            if q.get("events") == "1":
+                data["events"] = self.events
+            return ok(data)
+        if path == "/backup" and req.method == "POST":
+            return ok(dict(key="backups/vocab-test.json", words=len(self.words), events=len(self.events), deleted=0))
+        if path == "/effective" and self.effective:
+            if lang not in ("ko", "en"):
+                return ok({"error": "lang must be one of ko, en"}, 400)
+            return ok(dict(rows=self.effective_rows(lang), now=now))
+        if path == "/settings" and self.settings:
+            if req.method == "PUT":
+                self.opts.update(body.get("settings", body))
+            return ok(dict(settings=self.opts))
+        return ok({"error": "not found"}, 404)
+
+    def calls(self, method, prefix):
+        return [c for c in self.log if c[0] == method and c[1].startswith(prefix)]
+
+
+# ---------------------------------------------------------------- harness
+class Quiet(SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+def serve():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(ROOT)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/"
+
+
+def js(body):
+    return dict(status=200, content_type="text/javascript", headers={"access-control-allow-origin": "*"}, body=body)
+
+
+def fulfiller(kw):
+    return lambda route: route.fulfill(**kw)
+
+
+UPDATE_JS = Path.home().joinpath("projects/pages-common/update.js").read_text()
+
+
+def open_page(browser, base, api, user=ALEX, popup=None, viewport=None, errors=None):
+    ctx = browser.new_context(viewport=viewport or {"width": 1000, "height": 800}, accept_downloads=True)
+    ctx.route("https://www.gstatic.com/firebasejs/13.0.0/firebase-app.js", fulfiller(js(FAKE_APP)))
+    ctx.route("https://www.gstatic.com/firebasejs/13.0.0/firebase-auth.js", fulfiller(js(FAKE_AUTH)))
+    ctx.route("https://cdn.jsdelivr.net/**", fulfiller(js(UPDATE_JS)))
+    ctx.route(API + "/**", api.handle)
+    init = "if (!sessionStorage.getItem('fake:init')) { sessionStorage.setItem('fake:init', '1');"
+    if user:
+        init += f"localStorage.setItem('fake:user', {json.dumps(json.dumps(user))});"
+    init += "}"
+    if popup:
+        init += f"window.__popupUser = {json.dumps(popup)};"
+    ctx.add_init_script(init)
+    page = ctx.new_page()
+    page.on("dialog", lambda d: d.accept())
+    errs = [] if errors is None else errors
+    page.on("pageerror", lambda e: errs.append(str(e)))
+    page.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
+    page.goto(base)
+    return ctx, page
+
+
+def wait_list(page):
+    page.wait_for_selector(".row", timeout=10000)
+
+
+def row(page, lemma):
+    return page.locator(f'.row[data-lemma="{lemma}"]')
+
+
+def first_lemmas(page, n=3):
+    return page.eval_on_selector_all(".row", "(els, n) => els.sort((a,b)=>a.offsetTop-b.offsetTop).slice(0,n).map(e=>e.dataset.lemma)", n)
+
+
+def search(page, text):
+    page.fill("#q", text)
+    page.wait_for_timeout(250)
+
+
+def count_text(page):
+    return page.inner_text("#count")
+
+
+def chip(page, status):
+    return page.locator(f'.chip[data-s="{status}"] b').inner_text().replace(",", "")
+
+
+def main():
+    srv, base = serve()
+    errors = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+
+        # ---- signed out
+        api = FakeApi()
+        ctx, page = open_page(browser, base, api, user=None, popup=ALEX, errors=errors)
+        page.wait_for_selector("#gate:not([hidden])")
+        check(page.inner_text("#gate-title") == "Sign in" and page.is_visible("#signin"), "signed out: sign-in button shown")
+        check(not api.log, "signed out: no API calls")
+        check(page.evaluate("document.getElementById('version').dataset.state") != "unknown", "version light loaded (not grey)")
+        # ---- sign in
+        page.click("#signin")
+        wait_list(page)
+        check(page.is_hidden("#gate"), "signing in shows the app")
+        check(api.calls("GET", "/words") and api.log[0][0] == "GET", "words fetched after sign-in")
+        check(api.calls("GET", "/words")[0][2].get("since") == "0", "first load is a full pull (since=0)")
+        ctx.close()
+
+        # ---- popup cancelled
+        ctx, page = open_page(browser, base, FakeApi(), user=None, popup=ALEX, errors=[])
+        page.add_init_script("window.__popupError = 'auth/popup-closed-by-user'")
+        page.reload()
+        page.wait_for_selector("#signin:not([hidden])")
+        page.click("#signin")
+        page.wait_for_function("document.getElementById('gate-msg').textContent.includes('cancelled')")
+        check(True, "cancelled sign-in popup shows a message")
+        ctx.close()
+
+        # ---- 403
+        api = FakeApi()
+        ctx, page = open_page(browser, base, api, user=OTHER, errors=errors)
+        page.wait_for_selector("#gate:not([hidden])")
+        check("isn't allowed" in page.inner_text("#gate-msg") and "other@example.com" in page.inner_text("#gate-msg"), "403: not-allowed message names the account")
+        check(page.is_visible("#gate-signout") and page.is_hidden("#app"), "403: sign out offered, app hidden")
+        check(page.evaluate("Object.keys(localStorage).filter(k=>k.startsWith('vocab-site:words')).length") == 0, "403: no cached words")
+        page.click("#gate-signout")
+        page.wait_for_function("document.getElementById('signin') && !document.getElementById('signin').hidden")
+        check(True, "403: sign out returns to the sign-in")
+        ctx.close()
+
+        # ---- API unreachable, nothing cached
+        api = FakeApi()
+        api.mode = "down"
+        ctx, page = open_page(browser, base, api, errors=[])
+        page.wait_for_selector("#banner:not([hidden])")
+        check("Can't reach" in page.inner_text("#banner"), "unreachable: banner says so")
+        check("Couldn't load" in page.inner_text("#list-msg"), "unreachable: list says it couldn't load")
+        ctx.close()
+
+        # ---- main flows, desktop
+        api = FakeApi()
+        ctx, page = open_page(browser, base, api, errors=errors)
+        wait_list(page)
+        page.wait_for_function("document.getElementById('count').textContent.includes('10,003') || document.getElementById('count').textContent.includes('10003')")
+        check(page.locator(".row").count() < 80, "virtualised: few DOM rows for 10k words (%d)" % page.locator(".row").count())
+        check(chip(page, "") == "10,003".replace(",", "") or chip(page, "") == "10003", "chips: All count")
+        known = sum(1 for w in api.words.values() if w["lang"] == "ko" and w["status"] == "known") if False else sum(1 for (l, _), w in api.words.items() if l == "ko" and w["status"] == "known")
+        check(chip(page, "known") == str(known), "chips: known count matches data")
+        check("smarter-subs" in page.inner_text("#sources"), "per-source summary shown")
+        check(api.calls("GET", "/stats"), "stats requested")
+
+        # scrolling reaches the end
+        page.evaluate("document.getElementById('list').scrollTop = 1e9")
+        page.wait_for_timeout(300)
+        last = page.eval_on_selector_all(".row", "els => els.sort((a,b)=>a.offsetTop-b.offsetTop).pop().dataset.lemma")
+        check(last in ("힣", chr(0xAC00 + 9999)) or last >= chr(0xAC00 + 9990) or last == "힣", "scroll: last rows reachable (%s)" % last)
+        page.evaluate("document.getElementById('list').scrollTop = 0")
+
+        # search: prefix first, anywhere matches
+        search(page, "먹")
+        lem = first_lemmas(page, 3)
+        check(lem[0] == "먹" or lem[0] == "먹다", "search: prefix match first %s" % lem)
+        search(page, "나무")
+        check(first_lemmas(page, 1) == ["사과나무"], "search: matches anywhere in the word")
+        search(page, "")
+
+        # filters
+        page.click('.chip[data-s="learning"]')
+        n_learning = sum(1 for (l, _), w in api.words.items() if l == "ko" and w["status"] == "learning")
+        check(count_text(page).startswith(f"{n_learning:,} of"), "filter: status chip (%s)" % count_text(page))
+        page.select_option("#source", "korean-dict")
+        check("of" in count_text(page) and page.locator(".row").count() > 0, "filter: source (%s)" % count_text(page))
+        page.select_option("#kind", "guess")
+        check(page.locator(".row").count() == 0 and "No words match" in page.inner_text("#list-msg"), "filter: learning + korean-dict + guess is empty")
+        page.select_option("#kind", "explicit")
+        check(page.locator(".row").count() > 0, "filter: explicit shows rows")
+        page.click('.chip[data-s="learning"]')  # off
+        page.select_option("#source", "")
+        page.select_option("#kind", "guess")
+        page.wait_for_timeout(100)
+        check(all("guess" in t for t in page.eval_on_selector_all(".row .meta", "e=>e.map(x=>x.textContent)")), "filter: guesses show the guess marker")
+        page.select_option("#kind", "")
+
+        # sort
+        page.select_option("#sort", "updated")
+        check(first_lemmas(page, 1)[0] in ("먹다", "공부하다", "사과나무"), "sort: newest first")
+        page.select_option("#sort", "status")
+        check(page.eval_on_selector(".row", "e=>e.querySelector('[aria-pressed=true]').dataset.s") == "known", "sort: status puts known first")
+        page.select_option("#sort", "word")
+
+        # row content
+        search(page, "공부하다")
+        r = row(page, "공부하다")
+        check("korean-dict" in r.inner_text() and r.locator('[data-s="learning"][aria-pressed="true"]').count() == 1, "row: source and status shown")
+        search(page, "사과나무")
+        check("guess" in row(page, "사과나무").inner_text(), "row: guess marker")
+
+        # status change
+        search(page, "공부하다")
+        row(page, "공부하다").locator('[data-s="known"]').click()
+        page.wait_for_function("document.querySelector('.row[data-lemma=\"공부하다\"] [data-s=known]').getAttribute('aria-pressed')==='true'")
+        put = api.calls("PUT", "/words/")[-1]
+        check(put[3] == {"status": "known", "source": "vocab-site"} and put[2]["lang"] == "ko", "status change: PUT with source vocab-site")
+        check("vocab-site" in row(page, "공부하다").inner_text(), "status change: row shows new source")
+        # changing a guess to the same status still writes (makes it explicit)
+        search(page, "사과나무")
+        n = len(api.calls("PUT", "/words/"))
+        row(page, "사과나무").locator('[data-s="known"]').click()
+        page.wait_for_timeout(300)
+        check(len(api.calls("PUT", "/words/")) == n + 1 and "guess" not in row(page, "사과나무").inner_text(), "guess -> same status becomes explicit")
+        # explicit same status does nothing
+        n = len(api.calls("PUT", "/words/"))
+        row(page, "사과나무").locator('[data-s="known"]').click()
+        page.wait_for_timeout(200)
+        check(len(api.calls("PUT", "/words/")) == n, "explicit same status sends nothing")
+
+        # add word
+        search(page, "")
+        page.click("#add")
+        page.fill("#add-lemma", "새단어")
+        page.select_option("#add-status", "learning")
+        page.click("#add-form button[type=submit]")
+        page.wait_for_selector('.row[data-lemma="새단어"]')
+        check(api.words[("ko", "새단어")]["status"] == "learning" and api.words[("ko", "새단어")]["source"] == "vocab-site", "add word: saved with source vocab-site")
+        check(page.input_value("#q") == "새단어", "add word: list jumps to it")
+
+        # bulk change in batches
+        search(page, "")
+        page.click('.chip[data-s="unknown"]')
+        n_unknown = sum(1 for (l, _), w in api.words.items() if l == "ko" and w["status"] == "unknown")
+        page.click("#selall")
+        check(f"{n_unknown:,} words selected" in page.inner_text("#selcount"), "bulk: select all shown count")
+        api.batch_sizes.clear()
+        page.click('#selbar [data-bulk="ignored"]')
+        check(f"{n_unknown:,} words" in page.inner_text("#confirm-msg"), "bulk: confirm shows the count")
+        page.click('#confirm button[value="cancel"]')
+        check(not api.batch_sizes, "bulk: cancel sends nothing")
+        page.click('#selbar [data-bulk="ignored"]')
+        page.click("#confirm-ok")
+        page.wait_for_function("document.getElementById('selbar').hidden")
+        check(api.batch_sizes == [500] * (n_unknown // 500) + ([n_unknown % 500] if n_unknown % 500 else []), "bulk: batches of 500 %s" % api.batch_sizes)
+        check(sum(1 for (l, _), w in api.words.items() if l == "ko" and w["status"] == "unknown") == 0, "bulk: all unknown words changed")
+        page.wait_for_timeout(300)
+        check(chip(page, "unknown") == "0", "bulk: chip counts update")
+        page.click('.chip[data-s="unknown"]')  # clear filter if still on
+
+        # history is lazy
+        page.click('.chip[data-s=""]')
+        search(page, "먹다")
+        check(not api.calls("GET", "/export"), "history: nothing loaded before opening one")
+        row(page, "먹다").locator(".main").click()
+        page.wait_for_function("document.querySelectorAll('#d-history li').length >= 2")
+        check(len(api.calls("GET", "/export")) == 1 and api.calls("GET", "/export")[0][2].get("events") == "1", "history: one export?events=1 call")
+        check("large" in page.inner_text("#d-note") or "2 recorded" in page.inner_text("#d-note"), "history: note about size / count")
+        check("learning → known" in page.inner_text("#d-history") and "added as learning" in page.inner_text("#d-history"), "history: events listed")
+        page.click('#d-buttons [data-s="ignored"]')
+        page.wait_for_function("document.querySelectorAll('#d-history li').length >= 3")
+        check("known → ignored" in page.inner_text("#d-history"), "history: change from the dialog shows up")
+        page.click("#detail [data-close]")
+        row(page, "먹다").locator(".main").click()
+        page.wait_for_timeout(200)
+        check(len(api.calls("GET", "/export")) == 1, "history: second open reuses the download")
+        page.click("#detail [data-close]")
+        search(page, "")
+
+        # export
+        page.click("#menu-btn")
+        with page.expect_download() as d:
+            page.click('[data-act="export-json"]')
+        data = json.loads(Path(d.value.path()).read_text())
+        check(d.value.suggested_filename.endswith(".json") and len(data["words"]) > 10000, "export: JSON downloaded with all words")
+        page.click("#menu-btn")
+        with page.expect_download() as d:
+            page.click('[data-act="export-csv"]')
+        check(d.value.suggested_filename.endswith(".csv") and Path(d.value.path()).read_text().startswith("lang,lemma"), "export: CSV downloaded")
+
+        # backup
+        page.click("#menu-btn")
+        page.click('[data-act="backup"]')
+        page.wait_for_function("document.getElementById('toast').textContent.includes('Backed up')")
+        check(api.calls("POST", "/backup"), "backup: POST /backup and toast")
+
+        # import
+        tmp = Path(tempfile.mkdtemp()) / "in.json"
+        tmp.write_text(json.dumps({"version": 1, "words": [
+            {"lang": "ko", "lemma": "가져오기", "status": "known", "source": "anki", "inferred": 1, "updated_at": 1700000000000},
+            {"lang": "ko", "lemma": "두번째", "status": "learning", "source": "Bad Source!", "updated_at": 1700000001000},
+            {"lang": "en", "lemma": "Pear", "status": "ignored", "source": "anki", "updated_at": 1700000002000},
+            {"lang": "ko", "lemma": "나쁜", "status": "nonsense"},
+        ]}))
+        api.batch_sizes.clear()
+        page.click("#menu-btn")
+        page.set_input_files("#import-file", str(tmp))
+        page.wait_for_selector("#confirm[open]")
+        msg = page.inner_text("#confirm-msg")
+        check("3 words" in msg and "1 row" in msg and "skipped" in msg, "import: confirm shows count and skipped rows (%s)" % msg[:80])
+        page.click('#confirm button[value="cancel"]')
+        check(not api.batch_sizes and ("ko", "가져오기") not in api.words, "import: cancel sends nothing")
+        page.set_input_files("#import-file", str(tmp))
+        page.wait_for_selector("#confirm[open]")
+        page.click("#confirm-ok")
+        page.wait_for_function("document.getElementById('toast').textContent.includes('Imported')")
+        w = api.words[("ko", "가져오기")]
+        check(w["updated_at"] == 1700000000000 and w["source"] == "anki" and w["inferred"] == 1, "import: keeps source, time and guess flag")
+        check(api.words[("ko", "두번째")]["source"] == "import" and ("en", "pear") in api.words, "import: bad source -> import, English lower-cased")
+        page.wait_for_timeout(300)
+        search(page, "가져오기")
+        check(row(page, "가져오기").count() == 1, "import: new word visible after refresh")
+        search(page, "")
+        # bad file
+        bad = Path(tempfile.mkdtemp()) / "bad.json"
+        bad.write_text("not json")
+        page.set_input_files("#import-file", str(bad))
+        page.wait_for_function("document.getElementById('toast').textContent.includes('valid JSON')")
+        check(True, "import: invalid file reported")
+
+        # language switch
+        page.click('#langs [data-lang="en"]')
+        page.wait_for_function("document.getElementById('count').textContent.startsWith('3 words') || document.getElementById('count').textContent.startsWith('4 words')")
+        check(first_lemmas(page, 5)[0] in ("apple", "banana", "pear"), "language: English list shown")
+        search(page, "ban")
+        check(first_lemmas(page, 1) == ["banana"], "language: English search")
+        search(page, "")
+        page.click("#add")
+        page.fill("#add-lemma", "Kiwi")
+        page.click("#add-form button[type=submit]")
+        page.wait_for_function("document.querySelector('.row[data-lemma=kiwi]')")
+        check(api.words[("en", "kiwi")]["status"] == "learning", "language: English word added lower-cased")
+        page.click('#langs [data-lang="ko"]')
+        wait_list(page)
+        ctx.close()
+
+        # ---- effective view and options (present)
+        api = FakeApi(effective=True, settings=True)
+        ctx, page = open_page(browser, base, api, errors=errors)
+        wait_list(page)
+        page.wait_for_selector("#eff-wrap:not([hidden])")
+        check(page.is_visible("#eff-wrap"), "features present: Effective toggle visible")
+        page.click("#menu-btn")
+        check(page.is_visible("#menu-options"), "features present: Options in menu")
+        page.click("#menu-btn")
+        probe = [c for c in api.log if c[1] == "/effective"][0]
+        check(probe[2].get("lang") == "xx", "probe: invalid-lang request used (cheap)")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        page.select_option("#source", "family")
+        check(page.locator(".row").count() >= 1 and "via family" in page.inner_text(".row"), "effective: derived rows show via family")
+        lemma_family = page.eval_on_selector(".row", "e=>e.dataset.lemma")
+        row(page, lemma_family).locator('[data-s="learning"]').click()
+        page.wait_for_timeout(400)
+        check(api.words[("ko", lemma_family)]["status"] == "learning" and api.words[("ko", lemma_family)]["source"] == "vocab-site", "effective: editing writes an explicit row")
+        page.select_option("#source", "")
+        page.uncheck("#eff")
+        page.wait_for_function("!document.getElementById('count').textContent.includes('effective')")
+        page.click("#menu-btn")
+        page.click('[data-act="options"]')
+        page.wait_for_selector('#options-list input[data-key="ko.loanwords_known"]')
+        page.uncheck('#options-list input[data-key="ko.loanwords_known"]')
+        page.wait_for_function("document.getElementById('options-msg').textContent==='Saved.'")
+        check(api.opts["ko.loanwords_known"] is False and api.opts["ko.families_known"] is True, "options: toggle saved through PUT /settings")
+        ctx.close()
+
+        # ---- features missing (404): hidden
+        api = FakeApi(effective=False, settings=False)
+        ctx, page = open_page(browser, base, api, errors=errors)
+        wait_list(page)
+        page.wait_for_timeout(500)
+        check(page.is_hidden("#eff-wrap") and page.is_hidden("#menu-options"), "features missing: Effective toggle and Options hidden")
+        check(page.is_visible(".row"), "features missing: site otherwise works")
+        ctx.close()
+
+        # ---- feature disappears at runtime (404 later)
+        api = FakeApi()
+        ctx, page = open_page(browser, base, api, errors=[])
+        wait_list(page)
+        page.wait_for_selector("#eff-wrap:not([hidden])")
+        api.effective = False
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('eff-wrap').hidden")
+        check(not page.is_checked("#eff"), "runtime 404: toggle hidden and unchecked")
+        ctx.close()
+
+        # ---- cache: instant reopen, incremental refresh, cleared on sign-out/account change
+        api = FakeApi()
+        ctx, page = open_page(browser, base, api, errors=errors)
+        wait_list(page)
+        page.wait_for_timeout(600)
+        check(page.evaluate("!!localStorage.getItem('vocab-site:words:ko')"), "cache: saved to localStorage")
+        api.log.clear()
+        api.delay = 1.5
+        page.reload()
+        page.wait_for_selector(".row", timeout=1000)
+        check(len(api.calls("GET", "/words")) <= 1 and page.locator(".row").count() > 5, "cache: rows shown before the API answers")
+        page.wait_for_timeout(2500)
+        api.delay = 0
+        ws = api.calls("GET", "/words")
+        check(ws and int(ws[0][2]["since"]) > 1_000_000_000_000, "cache: refresh uses ?since= (%s)" % (ws[0][2] if ws else None))
+        api.words[("ko", "외부변경")] = dict(lemma="외부변경", status="known", pos=None, source="anki", inferred=0, updated_at=api.now())
+        page.reload()
+        page.wait_for_function("localStorage.getItem('vocab-site:words:ko').includes('외부변경')", timeout=8000)
+        check(True, "cache: incremental refresh picks up outside changes")
+        # account change: someone else's cache must not be used
+        page.evaluate("localStorage.setItem('fake:user', JSON.stringify({uid:'u-other', email:'alex@example.com'}))")
+        page.reload()
+        wait_list(page)
+        page.wait_for_timeout(300)
+        check(api.calls("GET", "/words")[-1][2]["since"] == "0", "cache: different account -> full pull, old cache dropped")
+        # sign out clears
+        page.click("#menu-btn")
+        page.click('[data-act="signout"]')
+        page.wait_for_selector("#signin:not([hidden])")
+        check(page.evaluate("Object.keys(localStorage).filter(k=>k.startsWith('vocab-site:')).length") == 0, "cache: cleared on sign-out")
+        ctx.close()
+
+        # ---- phone layout
+        api = FakeApi()
+        ctx, page = open_page(browser, base, api, viewport={"width": 390, "height": 844}, errors=errors)
+        wait_list(page)
+        page.wait_for_timeout(300)
+        m = page.evaluate("({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, sh: document.documentElement.scrollHeight, ch: document.documentElement.clientHeight})")
+        check(m["sw"] <= m["cw"] and m["sh"] <= m["ch"], "phone: no page scroll %s" % m)
+        over = page.evaluate("[...document.querySelectorAll('.row')].filter(r => r.scrollWidth > r.clientWidth + 1).length")
+        check(over == 0, "phone: rows don't overflow")
+        hdr = page.evaluate("(() => { const h = document.querySelector('header'); return h.scrollWidth <= h.clientWidth + 1; })()")
+        check(hdr, "phone: header fits")
+        page.locator(".row input[type=checkbox]").first.check()
+        sel_vis = page.is_visible("#selbar")
+        check(sel_vis, "phone: selection bar appears")
+        page.screenshot(path=str(Path(tempfile.gettempdir()) / "vocab-site-phone.png"))
+        ctx.close()
+
+        browser.close()
+    srv.shutdown()
+    bad = [e for e in errors if "Failed to load resource" not in e]
+    check(not bad, "no console errors / page errors %s" % bad[:3])
+    print("\n%d failure(s)" % len(failures))
+    for f in failures:
+        print(" -", f)
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

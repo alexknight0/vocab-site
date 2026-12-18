@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Vocabulary</title>
+  <meta name="theme-color" content="#161716">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="home-link" href="../home/" aria-label="Home" title="Home"
+      ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" /></svg
+    ></a>
+    <h1>Vocabulary</h1>
+    <button id="version" type="button" class="version" data-state="checking" aria-label="Checking for updates…" title="Checking for updates…"><i></i><span></span></button>
+    <div id="langs" class="seg" role="group" aria-label="Language" hidden>
+      <button type="button" data-lang="ko" aria-pressed="true">한국어</button>
+      <button type="button" data-lang="en" aria-pressed="false">EN</button>
+    </div>
+    <div id="menu" class="menu" hidden>
+      <button id="menu-btn" type="button" class="menu-btn" aria-label="Menu" aria-haspopup="true" aria-expanded="false">⋮</button>
+      <div id="menu-list" class="menu-list" hidden>
+        <div id="menu-user" class="menu-user"></div>
+        <button type="button" data-act="export-json">Download JSON</button>
+        <button type="button" data-act="export-csv">Download CSV</button>
+        <button type="button" data-act="import">Import a file…</button>
+        <button type="button" data-act="backup">Back up now</button>
+        <button type="button" data-act="options" id="menu-options" hidden>Options…</button>
+        <button type="button" data-act="signout">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Loading screen: visible until the first sign-in check finishes. The "taking a while" line
+       is revealed by CSS alone, so it works even if the Firebase modules never load. -->
+  <section id="boot" class="boot">
+    <p><span class="boot-spin"></span>Checking sign-in…</p>
+    <p class="boot-slow">This is taking a while. <a href="" onclick="location.reload();return false">Reload</a></p>
+  </section>
+
+  <section id="gate" class="gate" hidden>
+    <h2 id="gate-title"></h2>
+    <p id="gate-msg"></p>
+    <div class="gate-buttons">
+      <button id="signin" type="button" class="primary" hidden>Sign in with Google</button>
+      <button id="gate-retry" type="button" hidden>Try again</button>
+      <button id="gate-signout" type="button" hidden>Sign out</button>
+    </div>
+  </section>
+
+  <main id="app" hidden>
+    <div id="banner" class="banner" role="alert" hidden></div>
+    <div id="chips" class="chips"></div>
+    <div id="sources" class="sources"></div>
+    <div class="controls">
+      <input id="q" type="search" placeholder="Search words (any part of the word)" aria-label="Search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="filters">
+        <select id="source" aria-label="Source"></select>
+        <select id="kind" aria-label="Explicit or guess">
+          <option value="">Any kind</option>
+          <option value="explicit">Explicit only</option>
+          <option value="guess">Guesses only</option>
+        </select>
+        <select id="sort" aria-label="Sort by">
+          <option value="word">Sort: word</option>
+          <option value="updated">Sort: newest first</option>
+          <option value="status">Sort: status</option>
+        </select>
+      </div>
+      <label id="eff-wrap" class="eff" hidden><input type="checkbox" id="eff"> Effective view <span class="muted">(what the apps treat as known, including word families and loanwords)</span></label>
+    </div>
+    <div class="listbar">
+      <span id="count" aria-live="polite"></span>
+      <span class="spacer"></span>
+      <button id="selall" type="button">Select all shown</button>
+      <button id="add" type="button" class="primary">+ Add word</button>
+    </div>
+    <div id="list" class="list" tabindex="0"><div id="rows" class="rows"></div></div>
+    <div id="selbar" class="selbar" hidden>
+      <span id="selcount"></span>
+      <span class="selbtns">
+        <button type="button" data-bulk="known">Known</button>
+        <button type="button" data-bulk="learning">Learning</button>
+        <button type="button" data-bulk="ignored">Ignored</button>
+        <button type="button" data-bulk="unknown">Unknown</button>
+        <button type="button" id="selclear">Clear</button>
+      </span>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <dialog id="confirm">
+    <form method="dialog">
+      <p id="confirm-msg"></p>
+      <div class="dlg-buttons">
+        <button value="cancel" type="submit">Cancel</button>
+        <button value="ok" type="submit" class="primary" id="confirm-ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="add-dlg">
+    <form id="add-form" method="dialog">
+      <h2>Add a word</h2>
+      <label>Word (dictionary form, e.g. 먹다)
+        <input id="add-lemma" type="text" maxlength="100" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <label>Status
+        <select id="add-status">
+          <option value="learning">Learning</option>
+          <option value="known">Known</option>
+          <option value="ignored">Ignored</option>
+          <option value="unknown">Unknown</option>
+        </select>
+      </label>
+      <p id="add-msg" class="muted"></p>
+      <div class="dlg-buttons">
+        <button type="button" data-close>Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="detail">
+    <h2 id="d-lemma"></h2>
+    <p id="d-info" class="muted"></p>
+    <div id="d-buttons" class="statusbtns"></div>
+    <h3>History</h3>
+    <p id="d-note" class="muted"></p>
+    <ul id="d-history" class="history"></ul>
+    <div class="dlg-buttons"><button type="button" data-close>Close</button></div>
+  </dialog>
+
+  <dialog id="options">
+    <h2>Options</h2>
+    <p class="muted">Settings of the vocabulary API. They change what the "Effective view" (and the apps) count as known.</p>
+    <div id="options-list"></div>
+    <p id="options-msg" class="muted"></p>
+    <div class="dlg-buttons"><button type="button" data-close>Close</button></div>
+  </dialog>
+
+  <input id="import-file" type="file" accept=".json,application/json" hidden>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
