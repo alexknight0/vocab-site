@@ -602,12 +602,26 @@ function putLocal(word, previous) {
 
 async function setStatus(lemma, status) {
   const cur = lookup(lemma);
-  if (cur && cur.status === status && !cur.inferred) return;
+  const same = !!cur && cur.status === status && !cur.inferred;
+  if (same && !(status === "learning" && pkSupported())) return;
   const lang = S.lang, mine = session;
   try {
-    const r = await api.request(`/words/${enc(lemma)}?lang=${lang}`, { method: "PUT", body: { status, source: api.SOURCE } });
-    if (mine !== session || lang !== S.lang) return;
-    putLocal(r.word, cur?.status);
+    // A word shown known only because of its reviews would stay known after "learning": ask the API to delay.
+    let viaReviews = false;
+    if (status === "learning" && pkSupported()) {
+      try { viaReviews = (await api.wordEffective(lang, lemma)).via === "reviews"; } catch { /* plain PUT below */ }
+    }
+    if (same && !viaReviews) return;
+    if (!same) {
+      const r = await api.request(`/words/${enc(lemma)}?lang=${lang}`, { method: "PUT", body: { status, source: api.SOURCE } });
+      if (mine !== session || lang !== S.lang) return;
+      putLocal(r.word, cur?.status);
+    }
+    if (viaReviews) {
+      try { const d = await api.delay(lang, lemma); if (d.delayed) S.delayed.add(lemma); S.wstate.delete(lemma); } catch { /* the word is saved; Delay stays on the details */ }
+      if (S.effOn && S.effPk) await loadEffective();
+      if (mine !== session || lang !== S.lang) return;
+    }
     hideBanner();
     rebuild();
     if ($("detail").open && $("d-lemma").textContent === lemma) { fillDetail(lemma); loadReviewBits(lemma, mine); }

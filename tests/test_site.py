@@ -700,6 +700,17 @@ def main():
         page.wait_for_selector("#d-delay:not([hidden])")
         page.click("#detail [data-close]")
         check("probably known" in row(page, "복습중").inner_text(), "reset: word is probably known again")
+        # marking a probably-known word as learning delays it, as the dictionary does
+        n_post = len(api.calls("POST", "/words/"))
+        row(page, "복습중").locator('[data-s="learning"]').click()
+        page.wait_for_function("document.querySelector('.row[data-lemma=복습중]') && !document.querySelector('.row[data-lemma=복습중]').textContent.includes('probably known')")
+        check(len(api.calls("POST", "/words/")) == n_post + 1 and api.calls("POST", "/words/")[-1][1] == "/words/복습중/delay" and api.overrides.get("복습중") == 120,
+              "learning on a probably-known word: delay POSTed")
+        row(page, "복습중").locator(".main").click()
+        page.wait_for_selector("#d-reset:not([hidden])")
+        page.click("#d-reset")
+        page.wait_for_function("document.getElementById('d-rmsg').textContent.includes('60')")
+        page.click("#detail [data-close]")
         # numeric option
         page.click("#menu-btn")
         page.click('[data-act="options"]')
