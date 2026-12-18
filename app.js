@@ -14,7 +14,12 @@ const OPTION_LABELS = {
   "ko.loanwords_known": "Count loanwords as known",
   "en.families_known": "English: count word families as known",
   "en.loanwords_known": "English: count loanwords as known",
+  "ko.probably_known_items": "Probably known: how many reviewed items it takes",
+  "ko.probably_known_days": "Probably known: days an item's review interval must reach",
+  "en.probably_known_items": "English: probably known, items it takes",
+  "en.probably_known_days": "English: probably known, interval days",
 };
+const NUM_LIMITS = { probably_known_items: { min: 1, max: 50, step: 1 }, probably_known_days: { min: 0.1, max: 3650, step: "any" } };
 
 const S = {
   user: null,
@@ -23,8 +28,14 @@ const S = {
   now: 0, // sync point: the API's clock at the last sync, minus a few seconds
   loaded: false,
   stats: null, // /stats counts, shown until the list itself is loaded
-  features: { effective: false, settings: false },
+  features: { effective: false, settings: false, reviews: false, pk: false },
   effOn: false,
+  effPk: false, // the loaded effective rows include probably-known words
+  pkOn: api.getPref("pk", "1") !== "0", // "Probably known" toggle of the Effective view
+  summary: null, // Map lemma -> /reviews/summary entry of the current language
+  revEvents: new Map(), // lemma -> review events (loaded the first time a word's details open)
+  wstate: new Map(), // lemma -> /words/<lemma>?effective=1&probably_known=1 answer
+  delayed: new Set(), // lemmas delayed in this visit (the Reset button stays available)
   eff: null, // Map lemma -> {lemma, status, via} while the Effective view is on
   settings: null,
   f: { status: "", source: "", kind: "", q: "", sort: "word" },
@@ -143,6 +154,10 @@ function resetData() {
   S.stats = null;
   S.eff = null;
   S.effOn = false;
+  S.effPk = false;
+  S.summary = null;
+  S.revEvents = new Map(); S.wstate = new Map(); S.delayed = new Set();
+  S.features.reviews = false; S.features.pk = false;
   S.settings = null;
   S.selected = new Set();
   S.events = null;
@@ -153,6 +168,7 @@ function resetData() {
   $("kind").value = "";
   $("eff").checked = false;
   hideBanner();
+  applyFeatures();
 }
 
 function showBanner(msg) { $("banner").textContent = msg; $("banner").hidden = false; }
@@ -222,18 +238,59 @@ async function probeFeatures(mine) {
   try {
     S.settings = await api.request("/settings");
     S.features.settings = true;
+    detectPk();
   } catch (err) {
     if (err.kind === "notfound") S.features.settings = false;
     else if (err.kind === "forbidden") return handleError(err, mine);
   }
   if (mine !== session) return;
   applyFeatures();
+  await loadSummary(mine);
+}
+
+/** Probably-known support: the settings carry <lang>.probably_known_items (an old API has no such key). */
+function detectPk() {
+  const m = settingsMap(S.settings);
+  S.features.pk = m[`${S.lang}.probably_known_items`] !== undefined || m["ko.probably_known_items"] !== undefined;
+}
+const pkSupported = () => S.features.reviews && S.features.pk;
+
+/** One /reviews/summary read per language per visit; it is also the detection of the reviews feature (404 = absent). */
+async function loadSummary(mine) {
+  const lang = S.lang;
+  try {
+    const r = await api.reviewsSummary(lang);
+    if (mine !== session || lang !== S.lang) return;
+    S.summary = new Map((r.words || []).map((w) => [w.lemma, w]));
+    S.features.reviews = true;
+  } catch (err) {
+    if (mine !== session) return;
+    if (err.kind === "notfound") { S.features.reviews = false; S.summary = null; }
+    else if (err.kind === "forbidden") return handleError(err, mine);
+  }
+  applyFeatures();
+  rebuild();
+}
+
+/** Hides every review control once the API stops answering for them. */
+function reviewsGone() {
+  S.features.reviews = false;
+  S.summary = null;
+  applyFeatures();
+  rebuild();
+  if ($("detail").open) fillDetail($("d-lemma").textContent);
 }
 
 function applyFeatures() {
   $("eff-wrap").hidden = !S.features.effective;
+  $("pk-wrap").hidden = !(S.features.effective && pkSupported());
   $("menu-options").hidden = !S.features.settings;
+  $("d-reviews").hidden = !S.features.reviews;
   if (!S.features.effective && S.effOn) { S.effOn = false; $("eff").checked = false; rebuild({ top: true }); }
+  else if (S.effPk && !pkSupported()) {
+    S.effPk = false;
+    if (S.effOn) loadEffective().then(() => rebuild()).catch(() => {});
+  }
 }
 
 // ------------------------------------------------------------------ building the list
@@ -245,7 +302,7 @@ function buildBase() {
       out.push({
         lemma: e.lemma, status: e.status, via: e.via || "", pos: w?.pos || null,
         source: w ? w.source : "", inferred: w ? w.inferred || (e.via && e.via !== "explicit") : true,
-        updated_at: w ? w.updated_at : 0,
+        updated_at: w ? w.updated_at : 0, reviews: e.reviews || null,
       });
     }
     return out;
@@ -338,7 +395,9 @@ const live = new Map(); // row index -> element
 function metaOf(it) {
   const meta = el("span", { class: "meta" });
   const bits = [];
-  if (it.via) bits.push(it.via === "explicit" ? "explicit" : `via ${it.via}`);
+  const pk = it.via === "reviews";
+  if (pk) bits.push("probably known");
+  else if (it.via) bits.push(it.via === "explicit" ? "explicit" : `via ${it.via}`);
   if (it.source) bits.push(it.source);
   if (it.pos) bits.push(it.pos);
   meta.append(bits.join(" · "));
@@ -347,7 +406,16 @@ function metaOf(it) {
   }
   const when = ago(it.updated_at);
   if (when) meta.append(" · ", el("span", { text: when, title: new Date(it.updated_at).toLocaleString() }));
+  const rv = S.features.reviews && S.summary?.get(it.lemma);
+  if (rv) meta.append(" · ", el("span", { class: "rv", text: `${plural(rv.count, "review")}, up to ${fmtDays(rv.longest_interval)}` }));
+  if (pk && it.reviews) meta.title = pkTooltip(it.reviews);
   return meta;
+}
+
+const fmtDays = (d) => `${Math.round((Number(d) || 0) * 10) / 10} d`;
+function pkTooltip(r) {
+  return `Probably known: ${plural(r.count, "item")} reviewed at an interval of ${fmtDays(r.required)} or more` +
+    (r.longest != null ? `, longest ${fmtDays(r.longest)}` : "") + ".";
 }
 
 function statusButtons(current) {
@@ -361,7 +429,8 @@ function statusButtons(current) {
 }
 
 function rowSig(it) {
-  return [it.lemma, it.status, it.source, it.inferred, it.updated_at, it.via, it.pos, S.selected.has(it.lemma)].join("|");
+  return [it.lemma, it.status, it.source, it.inferred, it.updated_at, it.via, it.pos, S.selected.has(it.lemma),
+    S.features.reviews ? S.summary?.get(it.lemma)?.count ?? "" : "", S.summary?.get(it.lemma)?.longest_interval ?? "", it.reviews ? it.reviews.count + ":" + it.reviews.required : ""].join("|");
 }
 
 function buildRow(it, i) {
@@ -459,10 +528,31 @@ $("eff").addEventListener("change", async () => {
   }
 });
 
+$("pk").checked = S.pkOn;
+$("pk").addEventListener("change", async () => {
+  S.pkOn = $("pk").checked;
+  api.setPref("pk", S.pkOn ? "1" : "0");
+  if (!S.effOn) { S.eff = null; return; }
+  const mine = session;
+  try {
+    await loadEffective();
+    if (mine !== session) return;
+    S.selected.clear();
+    rebuild({ top: true });
+  } catch (err) {
+    if (!handleError(err, mine)) toast(`Couldn't load the effective view: ${err.message}`, true);
+  }
+});
+
 async function loadEffective() {
-  const r = await api.request(`/effective?lang=${S.lang}&format=rows`);
+  const pk = pkSupported() && S.pkOn;
+  const r = await api.effective(S.lang, pk);
   const rows = Array.isArray(r) ? r : r.rows || r.words || [];
-  S.eff = new Map(rows.map((x) => [x.lemma, { lemma: x.lemma, status: x.status, via: x.via || "" }]));
+  S.eff = new Map(rows.map((x) => [x.lemma, { lemma: x.lemma, status: x.status, via: x.via || "", reviews: x.reviews || null }]));
+  S.effPk = pk;
+  // An API that doesn't know probably_known ignores it: its options then lack probably_known_items.
+  if (pk && !Array.isArray(r) && r.options && r.options.probably_known_items === undefined) S.features.pk = false;
+  if (S.features.pk !== pkSupported() || !pk) applyFeatures();
 }
 
 // ------------------------------------------------------------------ language
@@ -476,14 +566,16 @@ $("langs").addEventListener("click", async (e) => {
   api.setPref("lang", S.lang);
   syncLangButtons();
   const mine = session;
-  S.words = new Map(); S.now = 0; S.loaded = false; S.eff = null; S.effOn = false; S.events = null; S.eventsPromise = null;
+  S.words = new Map(); S.now = 0; S.loaded = false; S.eff = null; S.effOn = false; S.effPk = false; S.events = null; S.eventsPromise = null;
+  S.summary = null; S.revEvents = new Map(); S.wstate = new Map(); S.delayed = new Set();
+  if (S.settings) detectPk();
   S.selected.clear();
   S.f = { status: "", source: "", kind: "", q: "", sort: S.f.sort };
   $("q").value = ""; $("kind").value = ""; $("eff").checked = false;
   const cached = api.loadCache(S.lang, S.user.uid);
   if (cached) { S.words = cached.words; S.now = cached.now; S.loaded = true; }
   rebuild({ top: true });
-  await Promise.all([refresh(mine), loadStats(mine)]);
+  await Promise.all([refresh(mine), loadStats(mine), loadSummary(mine)]);
 });
 
 // ------------------------------------------------------------------ editing
@@ -518,7 +610,7 @@ async function setStatus(lemma, status) {
     putLocal(r.word, cur?.status);
     hideBanner();
     rebuild();
-    if ($("detail").open && $("d-lemma").textContent === lemma) fillDetail(lemma);
+    if ($("detail").open && $("d-lemma").textContent === lemma) { fillDetail(lemma); loadReviewBits(lemma, mine); }
     return true;
   } catch (err) {
     if (!handleError(err, mine)) toast(`Couldn't change “${lemma}”: ${err.message}`, true);
@@ -630,6 +722,81 @@ function fillDetail(lemma) {
   $("d-info").textContent = info.join(" · ");
   $("d-buttons").replaceWith(Object.assign(statusButtons(it?.status), { id: "d-buttons" }));
   renderHistory(lemma);
+  renderReviews(lemma);
+}
+
+const delayBtn = () => $("d-delay"), resetBtn = () => $("d-reset");
+
+/** Review block of the details: summary, probably-known state, delay buttons, review events. */
+function renderReviews(lemma) {
+  const box = $("d-reviews");
+  box.hidden = !S.features.reviews;
+  if (!S.features.reviews) return;
+  const rv = S.summary?.get(lemma);
+  $("d-rsum").textContent = rv
+    ? `${plural(rv.count, "review")} of ${plural(rv.items, "item")} · last ${rv.last_at ? new Date(rv.last_at).toLocaleDateString() : "?"} (interval ${fmtDays(rv.last_interval)}) · longest interval ${fmtDays(rv.longest_interval)} · ${plural(rv.lapses || 0, "lapse")}` +
+      (rv.by_type && Object.keys(rv.by_type).length ? ` · ${Object.entries(rv.by_type).map(([t, n]) => `${t} ${n}`).join(", ")}` : "")
+    : "No reviews recorded for this word.";
+  const st = S.wstate.get(lemma);
+  const r = pkSupported() && st?.reviews;
+  const isPk = !!r && st.status === "known" && st.via === "reviews";
+  $("d-pk").textContent = !r ? "" : isPk
+    ? `Probably known: ${plural(r.count, "item")} reviewed at ${fmtDays(r.required)} or more (${r.items_needed} needed), longest ${fmtDays(r.longest)}.`
+    : `Not probably known: ${r.count} of ${r.items_needed} items reviewed at ${fmtDays(r.required)} or more.`;
+  delayBtn().hidden = !isPk;
+  const def = Number(settingsMap(S.settings)[`${S.lang}.probably_known_days`]);
+  resetBtn().hidden = !(r && (S.delayed.has(lemma) || (def && Number(r.required) !== def)));
+  const ul = $("d-revents");
+  ul.replaceChildren();
+  const evs = S.revEvents.get(lemma);
+  $("d-rnote").textContent = evs ? (evs.length ? plural(evs.length, "review event") : "No review events.") : "Loading review events…";
+  for (const ev of (evs || []).slice().sort((a, b) => b.at - a.at)) {
+    ul.append(el("li", {}, new Date(ev.at).toLocaleString(),
+      ` · ${ev.type} · ${ev.item} · ${ev.correct ? "correct" : "wrong"} · ${fmtDays(ev.interval_before)} → ${fmtDays(ev.interval_after)}`));
+  }
+}
+
+/** Loads the word's probably-known state every time and its review events the first time. */
+async function loadReviewBits(lemma, mine) {
+  if (!S.features.reviews) return;
+  const lang = S.lang;
+  const stale = () => mine !== session || lang !== S.lang || $("d-lemma").textContent !== lemma;
+  try {
+    const jobs = [];
+    if (pkSupported()) jobs.push(api.wordEffective(lang, lemma).then((a) => { S.wstate.set(lemma, a); }, (e) => { if (e.kind !== "notfound" && e.kind !== "bad") throw e; }));
+    if (!S.revEvents.has(lemma)) jobs.push(api.wordReviews(lang, lemma).then((r) => { S.revEvents.set(lemma, r.reviews || []); }));
+    await Promise.all(jobs);
+  } catch (err) {
+    if (err.kind === "notfound") { if (!stale()) reviewsGone(); return; }
+    if (!stale() && !handleError(err, mine)) $("d-rnote").textContent = `Couldn't load the review events: ${err.message}`;
+    return;
+  }
+  if (!stale()) renderReviews(lemma);
+}
+
+async function delayAction(reset) {
+  const lemma = $("d-lemma").textContent, mine = session, lang = S.lang;
+  const btns = [delayBtn(), resetBtn()];
+  for (const b of btns) b.disabled = true;
+  $("d-rmsg").textContent = reset ? "Resetting…" : "Delaying…";
+  try {
+    const r = reset ? await api.resetDelay(lang, lemma) : await api.delay(lang, lemma);
+    if (mine !== session || lang !== S.lang) return;
+    if (reset) { S.delayed.delete(lemma); $("d-rmsg").textContent = r.removed ? `Delay removed: back to ${fmtDays(r.required_days)}.` : "There was no delay to remove."; }
+    else {
+      if (r.delayed) S.delayed.add(lemma);
+      $("d-rmsg").textContent = r.delayed
+        ? `Delayed: it now needs an interval of ${fmtDays(r.required_days)} (was ${fmtDays(r.previous)})${r.capped ? ", the longest allowed" : ""}.`
+        : "It isn't probably known right now, so nothing changed.";
+    }
+    S.wstate.delete(lemma);
+    await Promise.all([loadReviewBits(lemma, mine), S.effOn && S.effPk ? loadEffective().then(() => rebuild()) : null]);
+  } catch (err) {
+    if (err.kind === "notfound" && mine === session) { S.features.pk = false; applyFeatures(); renderReviews(lemma); $("d-rmsg").textContent = ""; }
+    else if (!handleError(err, mine)) $("d-rmsg").textContent = `Couldn't ${reset ? "reset" : "delay"}: ${err.message}`;
+  } finally {
+    for (const b of btns) b.disabled = false;
+  }
 }
 
 function renderHistory(lemma) {
@@ -649,6 +816,8 @@ async function openDetail(lemma) {
   fillDetail(lemma);
   $("d-note").textContent = S.events ? "" : "Loading the full history from the API. It holds every change of every word, so this is a large download; it only happens once per visit.";
   if (!$("detail").open) $("detail").showModal();
+  $("d-rmsg").textContent = "";
+  loadReviewBits(lemma, mine);
   try {
     await loadEvents();
     if (mine === session && $("d-lemma").textContent === lemma) renderHistory(lemma);
@@ -660,6 +829,8 @@ async function openDetail(lemma) {
 $("detail").addEventListener("click", (e) => {
   const b = e.target.closest("#d-buttons button");
   if (b) setStatus($("d-lemma").textContent, b.dataset.s);
+  else if (e.target.closest("#d-delay")) delayAction(false);
+  else if (e.target.closest("#d-reset")) delayAction(true);
 });
 
 // ------------------------------------------------------------------ menu: export, import, backup, options, sign out
@@ -770,6 +941,8 @@ async function openOptions() {
   $("options").showModal();
   try {
     S.settings = await api.request("/settings");
+    detectPk();
+    applyFeatures();
     renderOptions();
   } catch (err) {
     if (err.kind === "notfound") { S.features.settings = false; applyFeatures(); $("options").close(); toast("This API has no settings.", true); }
@@ -780,11 +953,17 @@ async function openOptions() {
 function renderOptions() {
   const box = $("options-list");
   box.replaceChildren();
-  const entries = Object.entries(settingsMap(S.settings)).filter(([, v]) => typeof v === "boolean");
+  const entries = Object.entries(settingsMap(S.settings)).filter(([, v]) => typeof v === "boolean" || typeof v === "number");
   if (!entries.length) box.append(el("p", { class: "muted", text: "There are no options to change." }));
   for (const [key, value] of entries) {
-    const cb = el("input", { type: "checkbox", "data-key": key });
-    cb.checked = value;
+    let cb;
+    if (typeof value === "number") {
+      const lim = NUM_LIMITS[key.split(".")[1]] || {};
+      cb = el("input", { type: "number", "data-key": key, min: lim.min, max: lim.max, step: lim.step ?? "any", value: String(value) });
+    } else {
+      cb = el("input", { type: "checkbox", "data-key": key });
+      cb.checked = value;
+    }
     box.append(el("label", { class: "opt" }, cb, el("span", {}, OPTION_LABELS[key] || key, el("small", { text: key }))));
   }
 }
@@ -793,16 +972,23 @@ $("options-list").addEventListener("change", async (e) => {
   const cb = e.target.closest("input[data-key]");
   if (!cb) return;
   const mine = session;
-  const body = { [cb.dataset.key]: cb.checked }; // the API takes a flat patch of {key: bool}
+  const num = cb.type === "number";
+  if (num && (cb.value.trim() === "" || !cb.checkValidity())) {
+    $("options-msg").textContent = `Enter a number from ${cb.min} to ${cb.max}.`;
+    return;
+  }
+  const body = { [cb.dataset.key]: num ? Number(cb.value) : cb.checked }; // the API takes a flat patch of {key: bool|number}
   try {
     const r = await api.request("/settings", { method: "PUT", body });
     S.settings = r && typeof r === "object" && Object.keys(settingsMap(r)).length ? r : S.settings;
+    detectPk();
     renderOptions();
     $("options-msg").textContent = "Saved.";
+    S.wstate = new Map();
     if (S.effOn) { await loadEffective(); rebuild(); }
     else S.eff = null;
   } catch (err) {
-    cb.checked = !cb.checked;
+    if (num) renderOptions(); else cb.checked = !cb.checked;
     if (!handleError(err, mine)) $("options-msg").textContent = `Couldn't save: ${err.message}`;
   }
 });

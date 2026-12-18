@@ -59,9 +59,14 @@ export async function signOut() { set(null); }
 
 # ---------------------------------------------------------------- fake API
 class FakeApi:
-    def __init__(self, effective=True, settings=True):
+    def __init__(self, effective=True, settings=True, reviews=True, pk=True):
         self.effective = effective
         self.settings = settings
+        self.reviews_on = reviews  # /reviews, /reviews/summary
+        self.pk_on = pk  # probably_known, delay, numeric settings
+        self.pk_items = 5
+        self.pk_days = 60
+        self.overrides = {}  # lemma -> required days
         self.mode = "ok"  # ok | down
         self.delay = 0
         self.t0 = int(time.time() * 1000) - 10_000_000
@@ -85,6 +90,11 @@ class FakeApi:
                                              updated_at=self.t0 + 20_000_000)
         self.words[("en", "apple")] = dict(lemma="apple", status="learning", pos=None, source="anki", inferred=0, updated_at=self.t0)
         self.words[("en", "banana")] = dict(lemma="banana", status="known", pos=None, source="anki", inferred=1, updated_at=self.t0 + 5)
+        self.words[("ko", "복습중")] = dict(lemma="복습중", status="learning", pos=None, source="anki", inferred=0, updated_at=self.t0 + 30_000_000)
+        self.revs = {"복습중": [dict(source="anki", id=f"r{i}", type="anki-type", item=f"card{i}", at=self.t0 + 1000 * i, correct=1,
+                                    interval_before=50, interval_after=100) for i in range(5)],
+                     "먹다": [dict(source="smarter-subs", id=f"m{i}", type="netflix-sentence", item=f"s{i}", at=self.t0 + 500 * i, correct=i != 1,
+                                  interval_before=i, interval_after=i + 1) for i in range(3)]}
         self.events = [
             dict(id=1, lang="ko", lemma="먹다", old_status=None, new_status="learning", source="smarter-subs", inferred=0, at=self.t0 + 100),
             dict(id=2, lang="ko", lemma="먹다", old_status="learning", new_status="known", source="smarter-subs", inferred=0, at=self.t0 + 200),
@@ -107,11 +117,44 @@ class FakeApi:
                                 new_status=c["status"], source=w["source"], inferred=w["inferred"], at=at))
         return w
 
-    def effective_rows(self, lang):
+    def required(self, lemma):
+        return self.overrides.get(lemma, self.pk_days)
+
+    def qualifying(self, lemma, required=None):
+        req = self.required(lemma) if required is None else required
+        newest = {}
+        for e in sorted(self.revs.get(lemma, []), key=lambda e: e["at"]):
+            newest[e["item"]] = e["interval_after"]
+        return [v for v in newest.values() if v >= req]
+
+    def is_pk(self, lemma):
+        w = self.words.get(("ko", lemma))
+        return bool(self.pk_on and w and w["status"] == "learning" and len(self.qualifying(lemma)) >= self.pk_items)
+
+    def reviews_info(self, lemma):
+        q = self.qualifying(lemma)
+        return dict(count=len(q), longest=max(q) if q else None, required=self.required(lemma))
+
+    def summary(self):
+        out = []
+        for lemma, evs in self.revs.items():
+            newest = sorted(evs, key=lambda e: e["at"])[-1]
+            types = {}
+            for e in evs:
+                types[e["type"]] = types.get(e["type"], 0) + 1
+            out.append(dict(lemma=lemma, count=len(evs), items=len({e["item"] for e in evs}), last_at=newest["at"],
+                            last_interval=newest["interval_after"], longest_interval=max(e["interval_after"] for e in evs),
+                            lapses=sum(1 for e in evs if not e["correct"]), by_type=types))
+        return out
+
+    def effective_rows(self, lang, pk=False):
         rows = []
         for (l, lemma), w in self.words.items():
             if l == lang and w["status"] != "unknown":
-                rows.append(dict(lemma=lemma, status=w["status"], via="explicit"))
+                if pk and lang == "ko" and self.is_pk(lemma):
+                    rows.append(dict(lemma=lemma, status="known", via="reviews", reviews=self.reviews_info(lemma)))
+                else:
+                    rows.append(dict(lemma=lemma, status=w["status"], via="explicit"))
         if lang == "ko":
             for i, lemma in enumerate(sorted(x for (l, x), w in self.words.items() if l == "ko" and w["status"] == "known")[:5]):
                 rows.append(dict(lemma=lemma + "하다", status="known", via="family") if (lemma + "하다") not in [r["lemma"] for r in rows] else dict(lemma=lemma, status="known", via="explicit"))
@@ -122,7 +165,7 @@ class FakeApi:
         req = route.request
         u = urlparse(req.url)
         h = {"access-control-allow-origin": "*", "access-control-allow-headers": "authorization,content-type",
-             "access-control-allow-methods": "GET,POST,PUT,OPTIONS"}
+             "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS"}
         if req.method == "OPTIONS":
             return route.fulfill(status=204, headers=h)
         if self.mode == "down":
@@ -166,7 +209,35 @@ class FakeApi:
                 c.setdefault("source", body.get("source", "api"))
                 self.apply(body["lang"], c)
             return ok(dict(applied=len(ch), ignored=0, now=now))
+        if path == "/reviews/summary" and self.reviews_on:
+            return ok(dict(lang=lang, words=self.summary(), now=now))
+        if path == "/reviews" and self.reviews_on:
+            evs = sorted(self.revs.get(q.get("lemma"), []), key=lambda e: -e["at"])
+            return ok(dict(lang=lang, lemma=q.get("lemma"), reviews=evs[: int(q.get("limit", 100))], now=now))
+        m = re.match(r"^/words/([^/]+)/delay$", path)
+        if m and self.pk_on and req.method in ("POST", "DELETE"):
+            lemma = m.group(1)
+            prev = self.required(lemma)
+            if req.method == "DELETE":
+                removed = self.overrides.pop(lemma, None) is not None
+                return ok(dict(lemma=lemma, required_days=self.pk_days, previous=prev, removed=removed, now=now))
+            if not self.is_pk(lemma):
+                return ok(dict(lemma=lemma, required_days=prev, previous=prev, delayed=False, qualifies=False, now=now))
+            req_days = prev
+            while len(self.qualifying(lemma, req_days)) >= self.pk_items and req_days < 3650:
+                req_days *= 2
+            self.overrides[lemma] = req_days
+            return ok(dict(lemma=lemma, required_days=req_days, previous=prev, delayed=True, qualifies=False, now=now))
         m = re.match(r"^/words/([^/]+)$", path)
+        if m and req.method == "GET" and q.get("effective"):
+            lemma = m.group(1)
+            w = self.words.get((lang, lemma))
+            ans = dict(lang=lang, lemma=lemma, status=w["status"] if w else "unknown", via="explicit" if w else "none", row=w, now=now)
+            if q.get("probably_known") and self.pk_on:
+                ans["reviews"] = dict(self.reviews_info(lemma), items_needed=self.pk_items)
+                if self.is_pk(lemma):
+                    ans.update(status="known", via="reviews")
+            return ok(ans)
         if m and req.method == "PUT":
             w = self.apply(lang, dict(body, lemma=m.group(1)))
             return ok(dict(applied=True, word=w, now=now))
@@ -189,11 +260,22 @@ class FakeApi:
         if path == "/effective" and self.effective:
             if lang not in ("ko", "en"):
                 return ok({"error": "lang must be one of ko, en"}, 400)
-            return ok(dict(lang=lang, words=self.effective_rows(lang), now=now))
+            pk = q.get("probably_known") == "1" and self.pk_on
+            data = dict(lang=lang, words=self.effective_rows(lang, pk), now=now)
+            if pk:
+                data["options"] = dict(probably_known_items=self.pk_items, probably_known_days=self.pk_days)
+            return ok(data)
         if path == "/settings" and self.settings:
             if req.method == "PUT":
-                self.opts.update(body)
-            return ok(dict(settings=self.opts))
+                for k, v in body.items():
+                    if k.endswith("probably_known_items"):
+                        self.pk_items = v
+                    elif k.endswith("probably_known_days"):
+                        self.pk_days = v
+                    else:
+                        self.opts[k] = v
+            nums = {"ko.probably_known_items": self.pk_items, "ko.probably_known_days": self.pk_days} if self.pk_on else {}
+            return ok(dict(settings=dict(self.opts, **nums)))
         return ok({"error": "not found"}, 404)
 
     def calls(self, method, prefix):
@@ -326,9 +408,9 @@ def main():
         api = FakeApi()
         ctx, page = open_page(browser, base, api, errors=errors)
         wait_list(page)
-        page.wait_for_function("document.getElementById('count').textContent.includes('10,003') || document.getElementById('count').textContent.includes('10003')")
+        page.wait_for_function("document.getElementById('count').textContent.includes('10,004') || document.getElementById('count').textContent.includes('10004')")
         check(page.locator(".row").count() < 80, "virtualised: few DOM rows for 10k words (%d)" % page.locator(".row").count())
-        check(chip(page, "") == "10,003".replace(",", "") or chip(page, "") == "10003", "chips: All count")
+        check(chip(page, "") == "10,004".replace(",", "") or chip(page, "") == "10004", "chips: All count")
         known = sum(1 for w in api.words.values() if w["lang"] == "ko" and w["status"] == "known") if False else sum(1 for (l, _), w in api.words.items() if l == "ko" and w["status"] == "known")
         check(chip(page, "known") == str(known), "chips: known count matches data")
         check("smarter-subs" in page.inner_text("#sources"), "per-source summary shown")
@@ -368,7 +450,7 @@ def main():
 
         # sort
         page.select_option("#sort", "updated")
-        check(first_lemmas(page, 1)[0] in ("먹다", "공부하다", "사과나무"), "sort: newest first")
+        check(first_lemmas(page, 1)[0] in ("먹다", "공부하다", "사과나무", "복습중"), "sort: newest first")
         page.select_option("#sort", "status")
         check(page.eval_on_selector(".row", "e=>e.querySelector('[aria-pressed=true]').dataset.s") == "known", "sort: status puts known first")
         page.select_option("#sort", "word")
@@ -563,6 +645,119 @@ def main():
         page.check("#eff")
         page.wait_for_function("document.getElementById('eff-wrap').hidden")
         check(not page.is_checked("#eff"), "runtime 404: toggle hidden and unchecked")
+        ctx.close()
+
+        # ---- reviews: summary, probably known, delay, numeric options
+        api = FakeApi()
+        errs2 = []
+        ctx, page = open_page(browser, base, api, errors=errs2)
+        wait_list(page)
+        page.wait_for_selector("#pk-wrap:not([hidden])")
+        sums = api.calls("GET", "/reviews/summary")
+        check(len(sums) == 1 and sums[0][2].get("lang") == "ko", "reviews: one summary read for the language")
+        check(not api.calls("GET", "/reviews") or all(c[1] == "/reviews/summary" for c in api.calls("GET", "/reviews")), "reviews: no per-word reads for the list")
+        search(page, "먹다")
+        rv = row(page, "먹다").locator(".rv").inner_text()
+        check("3 reviews" in rv and "up to 3 d" in rv, "reviews: list row shows count and longest interval (%s)" % rv)
+        check(page.is_checked("#pk"), "probably known: toggle on by default")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        check(api.calls("GET", "/effective")[-1][2].get("probably_known") == "1", "probably known: effective asks with probably_known=1")
+        search(page, "복습중")
+        r = row(page, "복습중")
+        check("probably known" in r.inner_text() and r.locator('[data-s="known"][aria-pressed="true"]').count() == 1, "probably known: row labelled and shown as known")
+        tip = r.locator(".meta").get_attribute("title")
+        check("Probably known" in tip and "5 items" in tip and "60 d" in tip and "100 d" in tip, "probably known: tooltip (%s)" % tip)
+        page.uncheck("#pk")
+        page.wait_for_function("!document.querySelector('.row[data-lemma=복습중]').textContent.includes('probably known')")
+        check("probably_known" not in api.calls("GET", "/effective")[-1][2], "probably known: off asks for the plain view")
+        check(row(page, "복습중").locator('[data-s="learning"][aria-pressed="true"]').count() == 1, "probably known: off shows it as learning")
+        check(page.evaluate("localStorage.getItem('vocab-site:pk')") == "0", "probably known: toggle persisted")
+        page.check("#pk")
+        page.wait_for_selector('.row[data-lemma="복습중"]:has-text("probably known")')
+        # details: summary, events, delay, reset
+        n_before = len(api.calls("GET", "/reviews"))
+        row(page, "복습중").locator(".main").click()
+        page.wait_for_function("document.querySelectorAll('#d-revents li').length === 5")
+        check(len([c for c in api.calls("GET", "/reviews") if c[1] == "/reviews"]) == 1 and api.calls("GET", "/reviews")[-1][2].get("lemma") == "복습중", "details: review events read once, on opening")
+        check("5 reviews" in page.inner_text("#d-rsum") and "anki-type 5" in page.inner_text("#d-rsum"), "details: summary block (%s)" % page.inner_text("#d-rsum"))
+        li = page.inner_text("#d-revents li")
+        check("anki-type" in li and "card" in li and "correct" in li and "50 d → 100 d" in li, "details: event line shows type, item, result, interval (%s)" % li)
+        page.wait_for_selector("#d-delay:not([hidden])")
+        check("Probably known" in page.inner_text("#d-pk") and page.is_hidden("#d-reset"), "details: probably-known text, Delay shown, Reset hidden")
+        page.click("#d-delay")
+        page.wait_for_function("document.getElementById('d-rmsg').textContent.includes('120')")
+        check(api.calls("POST", "/words/")[-1][1] == "/words/복습중/delay" and api.overrides == {"복습중": 120}, "delay: POST and required days doubled")
+        page.wait_for_function("document.getElementById('d-delay').hidden")
+        check(page.is_visible("#d-reset") and "Not probably known" in page.inner_text("#d-pk"), "delay: word no longer probably known, Reset offered")
+        page.click("#detail [data-close]")
+        check("probably known" not in row(page, "복습중").inner_text(), "delay: word left the probably-known view")
+        row(page, "복습중").locator(".main").click()
+        page.wait_for_selector("#d-reset:not([hidden])")
+        page.click("#d-reset")
+        page.wait_for_function("document.getElementById('d-rmsg').textContent.includes('60')")
+        check(api.calls("DELETE", "/words/") and not api.overrides, "reset: DELETE removes the delay")
+        page.wait_for_selector("#d-delay:not([hidden])")
+        page.click("#detail [data-close]")
+        check("probably known" in row(page, "복습중").inner_text(), "reset: word is probably known again")
+        # numeric option
+        page.click("#menu-btn")
+        page.click('[data-act="options"]')
+        page.wait_for_selector('#options-list input[type=number][data-key="ko.probably_known_items"]')
+        check(page.locator('#options-list input[type=checkbox]').count() == 2, "options: booleans stay checkboxes")
+        page.fill('#options-list input[data-key="ko.probably_known_items"]', "7")
+        page.dispatch_event('#options-list input[data-key="ko.probably_known_items"]', "change")
+        page.wait_for_function("document.getElementById('options-msg').textContent==='Saved.'")
+        put = api.calls("PUT", "/settings")[-1]
+        check(put[3] == {"ko.probably_known_items": 7} and api.pk_items == 7, "options: number saved through PUT /settings")
+        check(page.input_value('#options-list input[data-key="ko.probably_known_days"]') == "60", "options: days input shown")
+        page.wait_for_timeout(200)
+        n_put = len(api.calls("PUT", "/settings"))
+        page.fill('#options-list input[data-key="ko.probably_known_items"]', "")
+        page.dispatch_event('#options-list input[data-key="ko.probably_known_items"]', "change")
+        page.wait_for_timeout(200)
+        check(len(api.calls("PUT", "/settings")) == n_put, "options: empty number is not sent")
+        page.click("#options [data-close]")
+        ctx.close()
+        check(not [e for e in errs2 if "Failed to load resource" not in e], "reviews present: no console errors")
+
+        # ---- reviews missing (404): no review UI, no errors
+        api = FakeApi(reviews=False, pk=False)
+        errs3 = []
+        ctx, page = open_page(browser, base, api, errors=errs3)
+        wait_list(page)
+        page.wait_for_timeout(500)
+        search(page, "먹다")
+        check(page.locator(".rv").count() == 0 and page.is_hidden("#pk-wrap"), "reviews missing: no summary text, no toggle")
+        row(page, "먹다").locator(".main").click()
+        page.wait_for_function("document.querySelectorAll('#d-history li').length >= 2")
+        check(page.is_hidden("#d-reviews") and page.is_hidden("#d-delay"), "reviews missing: details have no review block")
+        page.click("#detail [data-close]")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        check("probably_known" not in api.calls("GET", "/effective")[-1][2], "reviews missing: effective asked without probably_known")
+        page.click("#menu-btn")
+        page.click('[data-act="options"]')
+        page.wait_for_selector("#options-list input")
+        check(page.locator('#options-list input[type=number]').count() == 0, "reviews missing: no numeric options")
+        check([c[1] for c in api.log if c[1].startswith("/reviews")] == ["/reviews/summary"], "reviews missing: only the summary probe was sent")
+        ctx.close()
+        check(not [e for e in errs3 if "Failed to load resource" not in e], "reviews missing: no console errors")
+
+        # ---- reviews vanish mid-session
+        api = FakeApi()
+        errs4 = []
+        ctx, page = open_page(browser, base, api, errors=errs4)
+        wait_list(page)
+        page.wait_for_selector("#pk-wrap:not([hidden])")
+        search(page, "먹다")
+        check(page.locator(".rv").count() == 1, "reviews vanish: summary shown first")
+        api.reviews_on = False
+        row(page, "먹다").locator(".main").click()
+        page.wait_for_function("document.getElementById('d-reviews').hidden")
+        page.wait_for_function("document.querySelectorAll('.rv').length === 0")
+        check(page.is_hidden("#pk-wrap"), "reviews vanish: review UI hidden after a 404")
+        check(not [e for e in errs4 if "Failed to load resource" not in e], "reviews vanish: no console errors")
         ctx.close()
 
         # ---- cache: instant reopen, incremental refresh, cleared on sign-out/account change

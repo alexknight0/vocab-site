@@ -72,6 +72,7 @@
         </select>
       </div>
       <label id="eff-wrap" class="eff" hidden><input type="checkbox" id="eff"> Effective view <span class="muted">(what the apps treat as known, including word families and loanwords)</span></label>
+      <label id="pk-wrap" class="eff" hidden><input type="checkbox" id="pk" checked> Probably known <span class="muted">(add words the reviews say you know)</span></label>
     </div>
     <div class="listbar">
       <span id="count" aria-live="polite"></span>
@@ -130,6 +131,19 @@
     <h2 id="d-lemma"></h2>
     <p id="d-info" class="muted"></p>
     <div id="d-buttons" class="statusbtns"></div>
+    <div id="d-reviews" hidden>
+      <h3>Reviews</h3>
+      <p id="d-rsum" class="muted"></p>
+      <p id="d-pk" class="muted"></p>
+      <div class="dlg-buttons left">
+        <button id="d-delay" type="button" hidden title="Raise the interval this word's reviews must reach before it counts as probably known">Delay probably known</button>
+        <button id="d-reset" type="button" hidden>Reset delay</button>
+      </div>
+      <p id="d-rmsg" class="muted" role="status"></p>
+      <h4>Review events</h4>
+      <p id="d-rnote" class="muted"></p>
+      <ul id="d-revents" class="history"></ul>
+    </div>
     <h3>History</h3>
     <p id="d-note" class="muted"></p>
     <ul id="d-history" class="history"></ul>

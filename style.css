@@ -169,3 +169,6 @@ dialog input[type=text], dialog select { width: 100%; margin-top: 0.2rem; }
 .opt { display: flex; gap: 0.6rem; align-items: flex-start; padding: 0.4rem 0; }
 .opt input { margin-top: 0.25rem; width: 18px; height: 18px; accent-color: var(--accent); }
 .opt small { display: block; color: var(--muted); }
+.dlg-buttons.left { justify-content: flex-start; margin-top: 0.4rem; }
+h4 { margin: 0.6rem 0 0.2rem; font-size: 0.85rem; }
+.opt input[type=number] { width: 5.5rem; height: auto; margin-top: 0; padding: 0.3rem; }

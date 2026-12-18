@@ -60,6 +60,24 @@ export async function fetchWords(lang, since) {
   return { rows, now };
 }
 
+// ---------------------------------------------------------------- optional review endpoints
+// All of these are feature-detected by the caller: a 404 (kind "notfound") means the API has no reviews.
+const q = encodeURIComponent;
+
+/** GET /reviews/summary: {words:[{lemma,count,items,last_at,last_interval,longest_interval,lapses,by_type}]}. */
+export const reviewsSummary = (lang) => request(`/reviews/summary?lang=${lang}`);
+/** GET /reviews for one word: {reviews:[{source,id,type,item,at,correct,interval_before,interval_after}]}. */
+export const wordReviews = (lang, lemma, limit = 100) => request(`/reviews?lang=${lang}&lemma=${q(lemma)}&limit=${limit}`);
+/** GET /effective as rows; probably_known=1 adds via "reviews" rows with reviews:{count,longest,required}. */
+export const effective = (lang, probablyKnown = false) =>
+  request(`/effective?lang=${lang}&format=rows${probablyKnown ? "&probably_known=1" : ""}`);
+/** One word's derived state plus (probably_known=1) reviews:{count,longest,required,items_needed}. */
+export const wordEffective = (lang, lemma) => request(`/words/${q(lemma)}?lang=${lang}&effective=1&probably_known=1`);
+/** POST /words/<lemma>/delay: {required_days, previous, delayed, ...}. */
+export const delay = (lang, lemma) => request(`/words/${q(lemma)}/delay?lang=${lang}`, { method: "POST" });
+/** DELETE /words/<lemma>/delay: {required_days, previous, removed, ...}. */
+export const resetDelay = (lang, lemma) => request(`/words/${q(lemma)}/delay?lang=${lang}`, { method: "DELETE" });
+
 // ---------------------------------------------------------------- local cache
 // One entry per language: {uid, now, words: [[lemma, status, pos, source, inferred, at]]}.
 // Everything this site stores starts with "vocab-site:" (localStorage is shared by every site
