@@ -12,6 +12,8 @@ const STATUS_ORDER = { known: 0, learning: 1, ignored: 2, unknown: 3 };
 const OPTION_LABELS = {
   "ko.families_known": "Count word families as known (e.g. X하다 when X is known)",
   "ko.loanwords_known": "Count loanwords as known",
+  "en.families_known": "English: count word families as known",
+  "en.loanwords_known": "English: count loanwords as known",
 };
 
 const S = {
@@ -791,8 +793,7 @@ $("options-list").addEventListener("change", async (e) => {
   const cb = e.target.closest("input[data-key]");
   if (!cb) return;
   const mine = session;
-  const wrapped = S.settings && typeof S.settings.settings === "object";
-  const body = wrapped ? { settings: { [cb.dataset.key]: cb.checked } } : { [cb.dataset.key]: cb.checked };
+  const body = { [cb.dataset.key]: cb.checked }; // the API takes a flat patch of {key: bool}
   try {
     const r = await api.request("/settings", { method: "PUT", body });
     S.settings = r && typeof r === "object" && Object.keys(settingsMap(r)).length ? r : S.settings;

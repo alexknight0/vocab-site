@@ -189,10 +189,10 @@ class FakeApi:
         if path == "/effective" and self.effective:
             if lang not in ("ko", "en"):
                 return ok({"error": "lang must be one of ko, en"}, 400)
-            return ok(dict(rows=self.effective_rows(lang), now=now))
+            return ok(dict(lang=lang, words=self.effective_rows(lang), now=now))
         if path == "/settings" and self.settings:
             if req.method == "PUT":
-                self.opts.update(body.get("settings", body))
+                self.opts.update(body)
             return ok(dict(settings=self.opts))
         return ok({"error": "not found"}, 404)
 
