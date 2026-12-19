@@ -71,6 +71,10 @@ export const wordReviews = (lang, lemma, limit = 100) => request(`/reviews?lang=
 /** GET /effective as rows; probably_known=1 adds via "reviews" rows with reviews:{count,longest,required}. */
 export const effective = (lang, probablyKnown = false) =>
   request(`/effective?lang=${lang}&format=rows${probablyKnown ? "&probably_known=1" : ""}`);
+/** GET /effective rows changed at or after `since` (pass `after` = the previous answer's `after` while it said `more`).
+ *  A new API answers with cursor/rules/more; an old one ignores `since` and sends the full list without `cursor`. */
+export const effectiveSince = (lang, pk, since, after) =>
+  request(`/effective?lang=${lang}&format=rows${pk ? "&probably_known=1" : ""}&since=${since}${after ? `&after=${q(after)}` : ""}`);
 /** One word's derived state plus (probably_known=1) reviews:{count,longest,required,items_needed}. */
 export const wordEffective = (lang, lemma) => request(`/words/${q(lemma)}?lang=${lang}&effective=1&probably_known=1`);
 /** POST /words/<lemma>/delay: {required_days, previous, delayed, ...}. */

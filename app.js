@@ -37,6 +37,7 @@ const S = {
   wstate: new Map(), // lemma -> /words/<lemma>?effective=1&probably_known=1 answer
   delayed: new Set(), // lemmas delayed in this visit (the Reset button stays available)
   eff: null, // Map lemma -> {lemma, status, via} while the Effective view is on
+  effState: {}, // lang -> "pk"|"plain" -> {cursor, rules, at, rows}: the synced effective rows (see loadEffective)
   settings: null,
   f: { status: "", source: "", kind: "", q: "", sort: "word" },
   selected: new Set(),
@@ -153,6 +154,7 @@ function resetData() {
   S.loaded = false;
   S.stats = null;
   S.eff = null;
+  S.effState = {};
   S.effOn = false;
   S.effPk = false;
   S.summary = null;
@@ -544,14 +546,46 @@ $("pk").addEventListener("change", async () => {
   }
 });
 
+const EFF_MAX_AGE = 30 * 24 * 3600 * 1000;
+const effRow = (x) => ({ lemma: x.lemma, status: x.status, via: x.via || "", reviews: x.reviews || null });
+
+/** Loads the Effective rows into S.eff. The first use per language/view is a full load; later calls fetch only the
+ *  rows changed since the saved cursor and merge them (via "none" or status "unknown" removes). A full load again when
+ *  the API's `rules` changed, the answer has no `cursor` (old API) or the state is older than 30 days. */
 async function loadEffective() {
-  const pk = pkSupported() && S.pkOn;
-  const r = await api.effective(S.lang, pk);
-  const rows = Array.isArray(r) ? r : r.rows || r.words || [];
-  S.eff = new Map(rows.map((x) => [x.lemma, { lemma: x.lemma, status: x.status, via: x.via || "", reviews: x.reviews || null }]));
+  const lang = S.lang, pk = pkSupported() && S.pkOn;
+  const states = (S.effState[lang] ||= {}), key = pk ? "pk" : "plain";
+  let st = states[key], rows = null, cursor = null, full = null;
+  if (st && Date.now() - st.at < EFF_MAX_AGE) {
+    rows = new Map(st.rows);
+    cursor = st.cursor;
+    let after;
+    for (;;) {
+      const r = await api.effectiveSince(lang, pk, cursor, after);
+      if (typeof r.cursor !== "number" || r.rules !== st.rules) { rows = null; break; }
+      const list = Array.isArray(r) ? r : r.rows || r.words || [];
+      for (const x of list) {
+        if (x.via === "none" || x.status === "unknown") rows.delete(x.lemma); else rows.set(x.lemma, effRow(x));
+      }
+      cursor = r.cursor;
+      if (!r.more || !list.length) break;
+      after = r.after;
+    }
+  }
+  if (!rows) {
+    full = await api.effective(lang, pk);
+    const list = Array.isArray(full) ? full : full.rows || full.words || [];
+    rows = new Map(list.map((x) => [x.lemma, effRow(x)]));
+    if (!Array.isArray(full) && typeof full.cursor === "number") states[key] = { cursor: full.cursor, rules: full.rules, at: Date.now(), rows };
+    else delete states[key]; // old API: no cursor, so every refresh is a full load
+  } else {
+    states[key] = { cursor, rules: st.rules, at: st.at, rows };
+  }
+  if (lang !== S.lang) return;
+  S.eff = rows;
   S.effPk = pk;
   // An API that doesn't know probably_known ignores it: its options then lack probably_known_items.
-  if (pk && !Array.isArray(r) && r.options && r.options.probably_known_items === undefined) S.features.pk = false;
+  if (full && pk && !Array.isArray(full) && full.options && full.options.probably_known_items === undefined) S.features.pk = false;
   if (S.features.pk !== pkSupported() || !pk) applyFeatures();
 }
 

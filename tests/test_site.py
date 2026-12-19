@@ -59,8 +59,12 @@ export async function signOut() { set(null); }
 
 # ---------------------------------------------------------------- fake API
 class FakeApi:
-    def __init__(self, effective=True, settings=True, reviews=True, pk=True):
+    def __init__(self, effective=True, settings=True, reviews=True, pk=True, incremental=False):
         self.effective = effective
+        self.incremental = incremental  # /effective answers cursor/rules and understands since/after (new API)
+        self.rules = 1
+        self.estamp = 0
+        self.eff_prev = {}  # (lang, pk) -> lemma -> (stamp, row)
         self.settings = settings
         self.reviews_on = reviews  # /reviews, /reviews/summary
         self.pk_on = pk  # probably_known, delay, numeric settings
@@ -160,6 +164,20 @@ class FakeApi:
                 rows.append(dict(lemma=lemma + "하다", status="known", via="family") if (lemma + "하다") not in [r["lemma"] for r in rows] else dict(lemma=lemma, status="known", via="explicit"))
             rows.append(dict(lemma="커피", status="known", via="loanword"))
         return rows
+
+    def eff_stamped(self, lang, pk):
+        """Diffs the derived rows against the last answer, stamping changed lemmas; vanished ones become tombstones."""
+        prev = self.eff_prev.setdefault((lang, pk), {})
+        cur = {r["lemma"]: r for r in self.effective_rows(lang, pk)}
+        for lemma, r in cur.items():
+            if lemma not in prev or prev[lemma][1] != r:
+                self.estamp += 1
+                prev[lemma] = (self.estamp, r)
+        for lemma in list(prev):
+            if lemma not in cur and prev[lemma][1]["via"] != "none":
+                self.estamp += 1
+                prev[lemma] = (self.estamp, dict(lemma=lemma, status="unknown", via="none"))
+        return prev
 
     def handle(self, route):
         req = route.request
@@ -262,6 +280,23 @@ class FakeApi:
                 return ok({"error": "lang must be one of ko, en"}, 400)
             pk = q.get("probably_known") == "1" and self.pk_on
             data = dict(lang=lang, words=self.effective_rows(lang, pk), now=now)
+            if self.incremental:
+                stamped = self.eff_stamped(lang, pk)
+                if "since" in q:
+                    since, after = int(q["since"]), q.get("after")
+                    rows = sorted(((st, l) for l, (st, r) in stamped.items()
+                                   if st >= since and (after is None or (st, l) > (since, after))))
+                    limit = int(q.get("limit", 2))  # small pages so the client has to follow `more`
+                    page = rows[:limit]
+                    data["words"] = [stamped[l][1] for _, l in page]
+                    data["more"] = len(rows) > limit
+                    data["cursor"] = page[-1][0] if data["more"] else self.estamp
+                    if data["more"]:
+                        data["after"] = page[-1][1]
+                else:
+                    data["words"] = [r for _, r in stamped.values() if r["via"] != "none"]
+                    data["cursor"] = self.estamp
+                data["rules"] = self.rules
             if pk:
                 data["options"] = dict(probably_known_items=self.pk_items, probably_known_days=self.pk_days)
             return ok(data)
@@ -625,6 +660,78 @@ def main():
         page.uncheck('#options-list input[data-key="ko.loanwords_known"]')
         page.wait_for_function("document.getElementById('options-msg').textContent==='Saved.'")
         check(api.opts["ko.loanwords_known"] is False and api.opts["ko.families_known"] is True, "options: toggle saved through PUT /settings")
+        ctx.close()
+
+        # ---- incremental effective sync (new API: cursor/rules/since)
+        api = FakeApi(incremental=True)
+        ctx, page = open_page(browser, base, api, errors=errors)
+        wait_list(page)
+        page.wait_for_selector("#eff-wrap:not([hidden])")
+        effs = lambda: [c for c in api.calls("GET", "/effective") if c[2].get("lang") != "xx"]
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        check(len(effs()) == 1 and "since" not in effs()[0][2], "incremental: first use is a full load")
+        c1 = api.estamp
+        search(page, "커피")
+        check(page.locator('.row[data-lemma="커피"]').count() == 1, "incremental: full load shows the loanword")
+        # a word appears in the derived rows (changed outside the page)
+        api.words[("ko", "새단어")] = dict(lemma="새단어", status="known", pos=None, source="anki", inferred=0, updated_at=api.now())
+        page.uncheck("#eff")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        last = effs()[-1][2]
+        check(len(effs()) == 2 and last.get("since") == str(c1), "incremental: re-entering sends since=<cursor> (%s)" % last)
+        search(page, "새단어")
+        check(page.locator('.row[data-lemma="새단어"]').count() == 1, "incremental: since row merged (followed more pages)")
+        check(page.locator(".row").count() == 1 and len(effs()) >= 2, "incremental: merge keeps the rest of the rows")
+        # tombstone: the word stops being known
+        api.words[("ko", "새단어")]["status"] = "unknown"
+        api.words[("ko", "새단어")]["updated_at"] = api.now()
+        page.uncheck("#eff")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        search(page, "새단어")
+        check(len(effs()) == 3 and "since" in effs()[-1][2], "incremental: second return still uses since")
+        check(page.locator('.row[data-lemma="새단어"]').count() == 0, "incremental: via none tombstone removes the row")
+        search(page, "")
+        check(page.locator(".row").count() > 5, "incremental: other rows remain after the tombstone")
+        # an edit refreshes through since, not a full load
+        row(page, first_lemmas(page, 1)[0]).locator('[data-s="learning"]').click()
+        page.wait_for_timeout(400)
+        # rules change: full load again
+        n = len(effs())
+        api.rules += 1
+        page.uncheck("#eff")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        mine = effs()[n:]
+        check(len(mine) == 2 and "since" in mine[0][2] and "since" not in mine[1][2], "incremental: rules change -> since answer discarded, full load (%s)" % [c[2] for c in mine])
+        n = len(effs())
+        page.uncheck("#eff")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        check(len(effs()) == n + 1 and "since" in effs()[-1][2], "incremental: after the full load, back to since")
+        # stale state (> 30 days) -> full load
+        n = len(effs())
+        page.evaluate("(() => { const d = Date.now; Date.now = () => d() + 31 * 86400000; })()")
+        page.uncheck("#eff")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        check(len(effs()) == n + 1 and "since" not in effs()[-1][2], "incremental: state older than 30 days -> full load")
+        ctx.close()
+
+        # ---- old API shape (no cursor): every load is a full load
+        api = FakeApi(incremental=False)
+        ctx, page = open_page(browser, base, api, errors=errors)
+        wait_list(page)
+        page.wait_for_selector("#eff-wrap:not([hidden])")
+        effs = lambda: [c for c in api.calls("GET", "/effective") if c[2].get("lang") != "xx"]
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        page.uncheck("#eff")
+        page.check("#eff")
+        page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        check(len(effs()) == 2 and all("since" not in c[2] for c in effs()), "old API: no cursor -> full loads, since never sent")
         ctx.close()
 
         # ---- features missing (404): hidden
