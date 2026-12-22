@@ -155,6 +155,7 @@ function resetData() {
   S.stats = null;
   S.eff = null;
   S.effState = {};
+  S.side = null;
   S.effOn = false;
   S.effPk = false;
   S.summary = null;
@@ -319,6 +320,7 @@ function rebuild({ top = false } = {}) {
   applyFilters();
   if (top) $("list").scrollTop = 0;
   renderRows();
+  wantSide();
 }
 
 function applyFilters() {
@@ -406,6 +408,11 @@ function metaOf(it) {
   if (it.inferred) {
     meta.append(bits.length ? " · " : "", el("span", { class: "guess", text: it.via && it.via !== "explicit" && !it.source ? "derived" : "guess" }));
   }
+  const e = sideOf(it.lemma);
+  if (e && e.status !== it.status) {
+    const why = e.via === "family" && e.from ? `family of ${e.from}` : e.via === "reviews" ? "reviews" : e.via;
+    meta.append(" · ", el("span", { class: "effnote", text: `counts as ${(STATUS_LABEL[e.status] ?? e.status).toLowerCase()} (${why})` }));
+  }
   const when = ago(it.updated_at);
   if (when) meta.append(" · ", el("span", { text: when, title: new Date(it.updated_at).toLocaleString() }));
   const rv = S.features.reviews && S.summary?.get(it.lemma);
@@ -430,8 +437,23 @@ function statusButtons(current) {
   return box;
 }
 
+const VIA_TEXT = { explicit: "its own tag", guess: "a guess", family: "its family", loanword: "a loanword", reviews: "reviews (probably known)", none: "nothing" };
+
+/** The effective status at the right of a row: dim when it is the same as the tag, coloured when it differs. */
+function effChip(it) {
+  const e = sideOf(it.lemma);
+  if (!e) return null;
+  const why = e.via === "family" && e.from ? `its family (${e.from})` : VIA_TEXT[e.via] ?? e.via;
+  const differs = e.status !== it.status;
+  return el("span", {
+    class: `effchip s-${e.status}${differs ? " differs" : ""}`, "data-eff": e.status,
+    title: `Effective: ${STATUS_LABEL[e.status] ?? e.status}, from ${why}`, "aria-label": `Effective ${STATUS_LABEL[e.status] ?? e.status}`,
+  }, el("small", { text: "eff" }), el("b", { text: (STATUS_LABEL[e.status] ?? e.status)[0] }));
+}
+
 function rowSig(it) {
-  return [it.lemma, it.status, it.source, it.inferred, it.updated_at, it.via, it.pos, S.selected.has(it.lemma),
+  const e = sideOf(it.lemma);
+  return [it.lemma, it.status, it.source, it.inferred, it.updated_at, it.via, it.pos, S.selected.has(it.lemma), e ? `${e.status}:${e.via}:${e.from ?? ""}` : "",
     S.features.reviews ? S.summary?.get(it.lemma)?.count ?? "" : "", S.summary?.get(it.lemma)?.longest_interval ?? "", it.reviews ? it.reviews.count + ":" + it.reviews.required : ""].join("|");
 }
 
@@ -442,7 +464,7 @@ function buildRow(it, i) {
   row.append(cb,
     el("button", { type: "button", class: "main", title: "Details and history" },
       el("span", { class: "lemma", text: it.lemma }), metaOf(it)),
-    statusButtons(it.status));
+    statusButtons(it.status), effChip(it));
   row.dataset.sig = rowSig(it);
   return row;
 }
@@ -534,7 +556,7 @@ $("pk").checked = S.pkOn;
 $("pk").addEventListener("change", async () => {
   S.pkOn = $("pk").checked;
   api.setPref("pk", S.pkOn ? "1" : "0");
-  if (!S.effOn) { S.eff = null; return; }
+  if (!S.effOn) { S.eff = null; wantSide(); return; }
   const mine = session;
   try {
     await loadEffective();
@@ -547,13 +569,25 @@ $("pk").addEventListener("change", async () => {
 });
 
 const EFF_MAX_AGE = 30 * 24 * 3600 * 1000;
-const effRow = (x) => ({ lemma: x.lemma, status: x.status, via: x.via || "", reviews: x.reviews || null });
+const effRow = (x) => ({ lemma: x.lemma, status: x.status, via: x.via || "", from: x.from || null, reviews: x.reviews || null });
 
 /** Loads the Effective rows into S.eff. The first use per language/view is a full load; later calls fetch only the
  *  rows changed since the saved cursor and merge them (via "none" or status "unknown" removes). A full load again when
  *  the API's `rules` changed, the answer has no `cursor` (old API) or the state is older than 30 days. */
 async function loadEffective() {
   const lang = S.lang, pk = pkSupported() && S.pkOn;
+  const { rows, full } = await fetchEffective(lang, pk);
+  if (lang !== S.lang) return;
+  S.eff = rows;
+  S.effPk = pk;
+  // An API that doesn't know probably_known ignores it: its options then lack probably_known_items.
+  if (full && pk && !Array.isArray(full) && full.options && full.options.probably_known_items === undefined) S.features.pk = false;
+  if (S.features.pk !== pkSupported() || !pk) applyFeatures();
+}
+
+/** The Effective rows of [lang] (Map lemma -> row) from the synced state, updated with what changed since (see
+ *  loadEffective). Also used for the effective status shown beside each word in the normal list. */
+async function fetchEffective(lang, pk) {
   const states = (S.effState[lang] ||= {}), key = pk ? "pk" : "plain";
   let st = states[key], rows = null, cursor = null, full = null;
   if (st && Date.now() - st.at < EFF_MAX_AGE) {
@@ -581,12 +615,31 @@ async function loadEffective() {
   } else {
     states[key] = { cursor, rules: st.rules, at: st.at, rows };
   }
-  if (lang !== S.lang) return;
-  S.eff = rows;
-  S.effPk = pk;
-  // An API that doesn't know probably_known ignores it: its options then lack probably_known_items.
-  if (full && pk && !Array.isArray(full) && full.options && full.options.probably_known_items === undefined) S.features.pk = false;
-  if (S.features.pk !== pkSupported() || !pk) applyFeatures();
+  return { rows, full };
+}
+
+/** The effective status beside each word in the normal list (Alex, 2026-12-22): what the word counts as for the
+ *  apps (family, loanword, probably known), next to its own tag. Loaded in the background after the words, and again
+ *  (only what changed) after an edit or a setting; S.side = {lang, pk, rows}. */
+let sideLoading = null;
+function wantSide() {
+  if (!S.features.effective || S.effOn || !S.loaded) return;
+  const pk = pkSupported() && S.pkOn;
+  if (!S.sideStale && S.side?.lang === S.lang && S.side.pk === pk) return;
+  if (sideLoading) return;
+  const lang = S.lang, mine = session;
+  S.sideStale = false;
+  sideLoading = fetchEffective(lang, pk).then(({ rows }) => {
+    if (mine !== session || lang !== S.lang) return;
+    S.side = { lang, pk, rows };
+    renderRows();
+  }, () => {}).finally(() => { sideLoading = null; });
+}
+
+/** Effective status of [lemma] for the list beside its tag: {status, via, from?} (no row = unknown). */
+function sideOf(lemma) {
+  if (!S.side || S.side.lang !== S.lang || S.effOn) return null;
+  return S.side.rows.get(lemma) ?? { status: "unknown", via: "none" };
 }
 
 // ------------------------------------------------------------------ language
@@ -600,7 +653,7 @@ $("langs").addEventListener("click", async (e) => {
   api.setPref("lang", S.lang);
   syncLangButtons();
   const mine = session;
-  S.words = new Map(); S.now = 0; S.loaded = false; S.eff = null; S.effOn = false; S.effPk = false; S.events = null; S.eventsPromise = null;
+  S.words = new Map(); S.now = 0; S.loaded = false; S.eff = null; S.side = null; S.effOn = false; S.effPk = false; S.events = null; S.eventsPromise = null;
   S.summary = null; S.revEvents = new Map(); S.wstate = new Map(); S.delayed = new Set();
   if (S.settings) detectPk();
   S.selected.clear();
@@ -657,6 +710,7 @@ async function setStatus(lemma, status) {
       if (mine !== session || lang !== S.lang) return;
     }
     hideBanner();
+    S.sideStale = true; // (the edit may change other words' effective status too: its family)
     rebuild();
     if ($("detail").open && $("d-lemma").textContent === lemma) { fillDetail(lemma); loadReviewBits(lemma, mine); }
     return true;
@@ -1034,7 +1088,7 @@ $("options-list").addEventListener("change", async (e) => {
     $("options-msg").textContent = "Saved.";
     S.wstate = new Map();
     if (S.effOn) { await loadEffective(); rebuild(); }
-    else S.eff = null;
+    else { S.eff = null; S.sideStale = true; wantSide(); }
   } catch (err) {
     if (num) renderOptions(); else cb.checked = !cb.checked;
     if (!handleError(err, mine)) $("options-msg").textContent = `Couldn't save: ${err.message}`;

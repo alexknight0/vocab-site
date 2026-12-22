@@ -127,6 +127,16 @@ button:disabled { opacity: 0.5; cursor: default; }
 .row .meta { display: block; font-size: 0.75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .guess { color: var(--learning); }
 .statusbtns { display: flex; flex: none; }
+/* The effective status beside the tag (effChip): dim when the same, coloured when it differs. */
+.effchip { flex: none; width: 30px; height: 30px; margin-left: 4px; border-radius: 0.5rem; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1; border: 1px dashed var(--line, #444); opacity: 0.45; }
+.effchip small { font-size: 0.55rem; color: var(--muted); }
+.effchip b { font-size: 0.8rem; }
+.effchip.differs { opacity: 1; border-style: solid; }
+.effchip.differs.s-known { border-color: var(--known); color: var(--known); }
+.effchip.differs.s-learning { border-color: var(--learning); color: var(--learning); }
+.effchip.differs.s-ignored { border-color: var(--ignored); color: var(--ignored); }
+.effchip.differs.s-unknown { border-color: var(--unknown); color: var(--unknown); }
+.row .meta .effnote { color: var(--fg); }
 .statusbtns button { padding: 0.3rem 0; min-width: 34px; border-radius: 0; font-size: 0.8rem; border-left-width: 0; }
 .statusbtns button:first-child { border-radius: 0.5rem 0 0 0.5rem; border-left-width: 1px; }
 .statusbtns button:last-child { border-radius: 0 0.5rem 0.5rem 0; }

@@ -5,6 +5,7 @@ The site is served from this repo on a local port; the Firebase modules, the jsD
 light and the vocabulary API are all answered by page routes.
 """
 import json
+import os
 import re
 import sys
 import tempfile
@@ -643,8 +644,22 @@ def main():
         page.click("#menu-btn")
         probe = [c for c in api.log if c[1] == "/effective"][0]
         check(probe[2].get("lang") == "xx", "probe: invalid-lang request used (cheap)")
+        # the normal list shows each word's effective status beside its tag
+        page.wait_for_selector(".row .effchip")
+        chips = page.eval_on_selector_all(".row", "rs => rs.slice(0, 8).map(r => [r.dataset.lemma, r.querySelector('[aria-pressed=true]')?.dataset.s, r.querySelector('.effchip')?.dataset.eff])")
+        eff_rows = {r["lemma"]: r["status"] for r in api.effective_rows("ko")}
+        check(all(c[2] == eff_rows.get(c[0], "unknown") for c in chips) and len(chips) > 0, f"list: every row shows its effective status from /effective {chips[:3]}")
+        some = chips[0][0]
+        api.words[("ko", some)]["status"] = "ignored" if api.words[("ko", some)]["status"] != "ignored" else "known"
+        api.eff_prev = {}  # (the fake's next answer treats every row as changed)
+        page.click(f'.row[data-lemma="{some}"] [data-s="learning"]')
+        page.wait_for_timeout(600)
+        check(page.eval_on_selector(f'.row[data-lemma="{some}"] .effchip', "e => e.dataset.eff") == "learning", "list: after an edit the effective status is read again")
+        if os.environ.get("SHOTS"):
+            page.set_viewport_size({"width": 390, "height": 700}); page.wait_for_timeout(300); page.screenshot(path=os.environ["SHOTS"] + "/vocab-eff.png"); page.set_viewport_size({"width": 1000, "height": 800})
         page.check("#eff")
         page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
+        check(page.locator(".row .effchip").count() == 0, "effective view: no separate effective chip (the rows are effective)")
         page.select_option("#source", "family")
         check(page.locator(".row").count() >= 1 and "via family" in page.inner_text(".row"), "effective: derived rows show via family")
         lemma_family = page.eval_on_selector(".row", "e=>e.dataset.lemma")
@@ -670,7 +685,8 @@ def main():
         effs = lambda: [c for c in api.calls("GET", "/effective") if c[2].get("lang") != "xx"]
         page.check("#eff")
         page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
-        check(len(effs()) == 1 and "since" not in effs()[0][2], "incremental: first use is a full load")
+        # (the normal list's effective statuses load first, a full load; the view then continues from its cursor)
+        check(len(effs()) >= 1 and "since" not in effs()[0][2] and all("since" in c[2] for c in effs()[1:]), "incremental: first use is a full load")
         c1 = api.estamp
         search(page, "커피")
         check(page.locator('.row[data-lemma="커피"]').count() == 1, "incremental: full load shows the loanword")
@@ -680,7 +696,7 @@ def main():
         page.check("#eff")
         page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
         last = effs()[-1][2]
-        check(len(effs()) == 2 and last.get("since") == str(c1), "incremental: re-entering sends since=<cursor> (%s)" % last)
+        check("since" in last, "incremental: re-entering sends since=<cursor> (%s)" % last)
         search(page, "새단어")
         check(page.locator('.row[data-lemma="새단어"]').count() == 1, "incremental: since row merged (followed more pages)")
         check(page.locator(".row").count() == 1 and len(effs()) >= 2, "incremental: merge keeps the rest of the rows")
@@ -691,7 +707,7 @@ def main():
         page.check("#eff")
         page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
         search(page, "새단어")
-        check(len(effs()) == 3 and "since" in effs()[-1][2], "incremental: second return still uses since")
+        check("since" in effs()[-1][2], "incremental: second return still uses since")
         check(page.locator('.row[data-lemma="새단어"]').count() == 0, "incremental: via none tombstone removes the row")
         search(page, "")
         check(page.locator(".row").count() > 5, "incremental: other rows remain after the tombstone")
@@ -705,7 +721,8 @@ def main():
         page.check("#eff")
         page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
         mine = effs()[n:]
-        check(len(mine) == 2 and "since" in mine[0][2] and "since" not in mine[1][2], "incremental: rules change -> since answer discarded, full load (%s)" % [c[2] for c in mine])
+        full_at = [i for i, c in enumerate(mine) if "since" not in c[2]]
+        check(len(full_at) == 1 and full_at[0] >= 1 and "since" in mine[full_at[0] - 1][2], "incremental: rules change -> since answer discarded, full load (%s)" % [c[2] for c in mine])
         n = len(effs())
         page.uncheck("#eff")
         page.check("#eff")
@@ -731,7 +748,7 @@ def main():
         page.uncheck("#eff")
         page.check("#eff")
         page.wait_for_function("document.getElementById('count').textContent.includes('effective')")
-        check(len(effs()) == 2 and all("since" not in c[2] for c in effs()), "old API: no cursor -> full loads, since never sent")
+        check(len(effs()) >= 2 and all("since" not in c[2] for c in effs()), "old API: no cursor -> full loads, since never sent")
         ctx.close()
 
         # ---- features missing (404): hidden
